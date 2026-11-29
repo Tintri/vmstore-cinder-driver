@@ -172,3 +172,5 @@ Then remove `/root/vme29-lab` on the cinder-volume host. Replace `vme29` with yo
 
 | Date | Lab | Driver | V1 | V2 | V3 | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
+| 2026-11-29 | lab B, PCD 2026.12 (Dec), `vmstore_qcow2_volumes = false` | 3.0.12 with this change (b441f77) | PASS | SKIP | SKIP | V1 reverted by Cinder's generic copy, md5 equal to the file at snapshot time; the same Cinder failed every revert with 3.0.11 (missing `.info` file). V2: no qcow2 files with the option off. V3: 3.0.12 records image volumes raw. Cleanup complete. |
+| 2026-11-29 | lab A, PCD 2026.8 (Aug P2), `vmstore_qcow2_volumes = true` | 3.0.12 with this change | PASS | PASS | SKIP | V1 on the image volume (raw file recorded raw): reverted byte-exact. V2: refused, volume `error`, qcow2 file unchanged (md5, 1074135040 bytes, `qemu-img check` clean); with 3.0.9 the same revert cut the file to 1073741824 bytes. V3: 3.0.12 records image volumes raw. Cleanup complete. |
