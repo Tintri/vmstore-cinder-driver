@@ -172,6 +172,13 @@ class VmstoreNfsDriver(nfs.NfsDriver):
                     generic byte copy, and a raw file is left to that copy
                     only if the destination reports creating raw volumes
                     (new pool capability vmstore_qcow2_volumes).
+                 - [VME-38]: delete_group_snapshot. A group snapshot whose
+                    snapshots still have volumes created from them is
+                    refused before any snapshot is touched: Cinder keeps it
+                    (status error) and its snapshots (available). Cinder's
+                    generic group delete dropped those snapshot records
+                    while VMstore kept the snapshots. Other group calls
+                    still use Cinder's generic group code.
 
     """
 
@@ -1239,6 +1246,83 @@ class VmstoreNfsDriver(nfs.NfsDriver):
             return
         LOG.info('Snapshot %(name)s (VMstore %(uuid)s) deleted successfully',
                  {'name': name, 'uuid': snap_uuid})
+
+    def delete_group_snapshot(self, context, group_snapshot, snapshots):
+        """Delete a group snapshot, or refuse while volumes use its snapshots.
+
+        The driver has no other group calls, so Cinder runs groups through
+        its generic code on top of the single-volume calls. Cinder's generic
+        group snapshot delete takes SnapshotIsBusy from a member and then
+        destroys every member record anyway, so a snapshot that volumes
+        created from it still use stayed on VMstore with no Cinder record
+        (lab test G8, VME-38).
+
+        Here the delete is refused before any snapshot is touched when
+        volumes were created from one of its snapshots. A refused group
+        delete can only end in error, so Cinder keeps the group snapshot
+        with status error and its snapshots available; deleting it again
+        once those volumes are gone works. Otherwise each snapshot is
+        deleted with delete_snapshot; if VMstore still refuses one as busy
+        (a clone Cinder has no record of), the delete is reported failed
+        and Cinder keeps the records.
+
+        :param context: the request context (elevated by Cinder)
+        :param group_snapshot: the group snapshot
+        :param snapshots: its snapshots
+        :returns: model update for the group snapshot, model updates for its
+                  snapshots
+        """
+        in_use = self._snapshots_with_volumes(context, snapshots)
+        if in_use:
+            LOG.warning(
+                'Group snapshot %(group_snapshot)s not deleted: volumes '
+                'created from its snapshots still exist (%(in_use)s). Delete '
+                'those volumes, or the group created from it, then delete '
+                'the group snapshot again.',
+                {'group_snapshot': group_snapshot.id,
+                 'in_use': '; '.join(in_use)})
+            return ({'status': fields.GroupSnapshotStatus.ERROR},
+                    [{'id': snapshot.id,
+                      'status': fields.SnapshotStatus.AVAILABLE}
+                     for snapshot in snapshots])
+
+        model_update = {'status': group_snapshot.status}
+        snapshot_updates = []
+        for snapshot in snapshots:
+            update = {'id': snapshot.id}
+            try:
+                self.delete_snapshot(snapshot)
+                update['status'] = fields.SnapshotStatus.DELETED
+            except exception.SnapshotIsBusy:
+                update['status'] = fields.SnapshotStatus.AVAILABLE
+                model_update['status'] = fields.GroupSnapshotStatus.ERROR
+            except Exception as e:
+                LOG.error('Group snapshot %(group_snapshot)s: snapshot '
+                          '%(snapshot)s not deleted: %(err)s',
+                          {'group_snapshot': group_snapshot.id,
+                           'snapshot': snapshot.id, 'err': e})
+                update['status'] = fields.SnapshotStatus.ERROR
+                model_update['status'] = fields.GroupSnapshotStatus.ERROR
+            snapshot_updates.append(update)
+        return model_update, snapshot_updates
+
+    @staticmethod
+    def _snapshots_with_volumes(ctxt, snapshots):
+        """Return '<snapshot id>: <volume ids>' for each snapshot in use.
+
+        A snapshot is in use while Cinder has a volume created from it; the
+        array refuses to delete it (ERR-API-3107). Read with an admin
+        context: the volumes may belong to another project.
+        """
+        admin_context = ctxt.elevated()
+        in_use = []
+        for snapshot in snapshots:
+            volumes = objects.VolumeList.get_all(
+                admin_context, filters={'snapshot_id': snapshot.id})
+            if volumes:
+                in_use.append('%s: %s' % (
+                    snapshot.id, ', '.join(v.id for v in volumes)))
+        return in_use
 
     def copy_image_to_volume(self,
                              context: context.RequestContext,

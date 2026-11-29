@@ -492,6 +492,112 @@ class VmstoreNfsDriverSnapshotTestCase(test.TestCase):
 
         driver.vmstore.snapshots.delete.assert_not_called()
 
+    # VME-38: delete_group_snapshot never drops records VMstore keeps.
+    # Cinder's generic group snapshot delete destroyed every member record
+    # even when a member was busy (lab test G8: 2 snapshots left on VMstore
+    # with no Cinder record).
+
+    @staticmethod
+    def _member(snap_id, provider_id):
+        snapshot = mock.Mock()
+        snapshot.id = snap_id
+        snapshot.provider_id = provider_id
+        snapshot.__getitem__ = lambda s, key: {'name': 'snapshot-%s'
+                                               % snap_id}[key]
+        return snapshot
+
+    def _group_snapshot(self):
+        group_snapshot = mock.Mock()
+        group_snapshot.id = 'gsnap-1'
+        group_snapshot.status = 'deleting'
+        members = [self._member('m1', 'array-1'),
+                   self._member('m2', 'array-2')]
+        return group_snapshot, members
+
+    @staticmethod
+    def _volumes_from(by_snapshot):
+        """VolumeList.get_all stand-in: volume ids per snapshot id."""
+        def get_all(ctxt, filters=None, **kwargs):
+            return [mock.Mock(id=vol_id)
+                    for vol_id in by_snapshot.get(filters['snapshot_id'], [])]
+        return get_all
+
+    @mock.patch('cinder.objects.VolumeList.get_all')
+    def test_delete_group_snapshot_refused_while_volumes_use_a_member(
+            self, mock_get_all):
+        driver = self._driver()
+        group_snapshot, members = self._group_snapshot()
+        mock_get_all.side_effect = self._volumes_from({'m2': ['vol-from-m2']})
+        user_context = context.RequestContext('user', 'project',
+                                              is_admin=False)
+
+        model_update, snapshot_updates = driver.delete_group_snapshot(
+            user_context, group_snapshot, members)
+
+        self.assertEqual({'status': 'error'}, model_update)
+        self.assertEqual([{'id': 'm1', 'status': 'available'},
+                          {'id': 'm2', 'status': 'available'}],
+                         snapshot_updates)
+        driver.vmstore.snapshots.delete.assert_not_called()
+        # Volumes of any project count: the lookup uses an admin context.
+        self.assertEqual(2, mock_get_all.call_count)
+        for call in mock_get_all.call_args_list:
+            self.assertTrue(call.args[0].is_admin)
+
+    @mock.patch('cinder.objects.VolumeList.get_all')
+    def test_delete_group_snapshot_deletes_every_member_when_none_used(
+            self, mock_get_all):
+        driver = self._driver()
+        group_snapshot, members = self._group_snapshot()
+        mock_get_all.side_effect = self._volumes_from({})
+
+        model_update, snapshot_updates = driver.delete_group_snapshot(
+            self.context, group_snapshot, members)
+
+        self.assertEqual({'status': 'deleting'}, model_update)
+        self.assertEqual([{'id': 'm1', 'status': 'deleted'},
+                          {'id': 'm2', 'status': 'deleted'}],
+                         snapshot_updates)
+        driver.vmstore.snapshots.delete.assert_has_calls(
+            [mock.call('array-1', missing_ok=False),
+             mock.call('array-2', missing_ok=False)])
+
+    @mock.patch('cinder.objects.VolumeList.get_all')
+    def test_delete_group_snapshot_busy_on_vmstore_keeps_records(
+            self, mock_get_all):
+        """A clone Cinder has no record of: VMstore still refuses."""
+        driver = self._driver()
+        group_snapshot, members = self._group_snapshot()
+        mock_get_all.side_effect = self._volumes_from({})
+        driver.vmstore.snapshots.delete.side_effect = [
+            None, api.VmstoreException(code='ERR-API-3107', message='busy')]
+
+        model_update, snapshot_updates = driver.delete_group_snapshot(
+            self.context, group_snapshot, members)
+
+        # error makes Cinder raise before it destroys any record.
+        self.assertEqual({'status': 'error'}, model_update)
+        self.assertEqual([{'id': 'm1', 'status': 'deleted'},
+                          {'id': 'm2', 'status': 'available'}],
+                         snapshot_updates)
+
+    @mock.patch('cinder.objects.VolumeList.get_all')
+    def test_delete_group_snapshot_other_failure_marks_member_error(
+            self, mock_get_all):
+        driver = self._driver()
+        group_snapshot, members = self._group_snapshot()
+        mock_get_all.side_effect = self._volumes_from({})
+        driver.vmstore.snapshots.delete.side_effect = [
+            api.VmstoreException(code='ERR-API-0001', message='boom'), None]
+
+        model_update, snapshot_updates = driver.delete_group_snapshot(
+            self.context, group_snapshot, members)
+
+        self.assertEqual({'status': 'error'}, model_update)
+        self.assertEqual([{'id': 'm1', 'status': 'error'},
+                          {'id': 'm2', 'status': 'deleted'}],
+                         snapshot_updates)
+
 
 class VmstoreNfsDriverCreateSnapshotTestCase(test.TestCase):
     """Test cases for create_snapshot VD lookup."""

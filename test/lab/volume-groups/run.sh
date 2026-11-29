@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Volume groups and group snapshots lab test (VME-38). The driver does not implement the
-# group calls, so Cinder runs its generic group code on top of the driver's single-volume
+# Volume groups and group snapshots lab test (VME-38). The driver implements only
+# delete_group_snapshot (3.0.12): Cinder runs its generic group code on top of the single-volume
 # calls. This checks that path end to end, including the VMstore side of group snapshots.
 # Runbook: docs/runbooks/volume-groups-lab-test.md
 #
@@ -239,18 +239,26 @@ else result G7 FAIL "second group snapshot ${s:-not created}"; fi
 
 echo "### $(ts) G8 delete the group snapshot that $PREFIX-from-snap was made from, while that group exists"
 out=$(cli "$C14 group-snapshot-delete $GS1"); [ -n "$out" ] && echo "  cli: $(head -2 <<<"$out" | paste -sd' ' -)"
-s=$(wait_for gsstat "$GS1"); u=0; left=0
-for id in $M1; do u=$((u + $(on_array "$id"))); in_cinder "$id" && left=$((left + 1)); done
-echo "  group snapshot: $s; member snapshots in Cinder: $left; on VMstore: $u"
-if [ "$s" = available ] && [ $left = 2 ]; then result G8 PASS "Cinder kept the group snapshot (refused while volumes use it): $(head -1 <<<"$out" | cut -c1-160)"
+s=$(wait_for gsstat "$GS1"); u=0; left=0; avail=0
+for id in $M1; do u=$((u + $(on_array "$id"))); st=$(cli "openstack volume snapshot show $id -f value -c status 2>/dev/null")
+  [ -n "$st" ] && left=$((left + 1)); [ "$st" = available ] && avail=$((avail + 1)); done
+echo "  group snapshot: $s; member snapshots in Cinder: $left ($avail available); on VMstore: $u"
+# A refused group delete can only end in error in Cinder (driver 3.0.12 VME-38 guard): it passes
+# when both member snapshots stay available in Cinder and on VMstore. Members in error (3.0.9) fail.
+if [[ "$s" =~ ^(available|error)$ ]] && [ $avail = 2 ] && [ $u = 2 ]; then result G8 PASS "refused while volumes use it: group snapshot kept ($s), both member snapshots available and on VMstore"
 elif [ "$s" = deleted ] && [ $u = 0 ]; then result G8 PASS "deleted in Cinder and on VMstore"
 elif [ "$s" = deleted ]; then result G8 FAIL "Cinder deleted the group snapshot and its member records, but VMstore kept $u snapshot(s) still used by volumes made from them: orphaned on the array (cleanup removes them)"
-else result G8 FAIL "group snapshot $s, $left member snapshots in Cinder, $u on VMstore"; fi
+else result G8 FAIL "group snapshot $s, $left member snapshots in Cinder ($avail available), $u on VMstore"; fi
 
-echo "### $(ts) G9 delete every group with its volumes"
+echo "### $(ts) G9 delete every group with its volumes: groups made from a source, a group snapshot G8 kept, the source group"
 ok=1; files=
 for v in $(cat "$OUT/ids"); do p=$(fpath "$v"); [ -n "$p" ] && files="$files $p"; done
-for g in $G4 $G5 $G; do cli "$C13 group-delete --delete-volumes $g"; s=$(wait_for gstat "$g"); echo "  group $g: $s"; [ "$s" = deleted ] || ok=0; done
+for g in $G4 $G5; do cli "$C13 group-delete --delete-volumes $g"; s=$(wait_for gstat "$g"); echo "  group $g: $s"; [ "$s" = deleted ] || ok=0; done
+if [ -n "$(gsstat "$GS1")" ]; then   # kept by G8: deletable now that no volume uses its snapshots
+  cli "$C14 group-snapshot-delete $GS1"; s=$(wait_for gsstat "$GS1"); u=0; for id in $M1; do u=$((u + $(on_array "$id"))); done
+  echo "  group snapshot $GS1 kept by G8: $s, member snapshots on VMstore: $u"; { [ "$s" = deleted ] && [ $u = 0 ]; } || ok=0
+fi
+for g in $G; do cli "$C13 group-delete --delete-volumes $g"; s=$(wait_for gstat "$g"); echo "  group $g: $s"; [ "$s" = deleted ] || ok=0; done
 for v in $(cat "$OUT/ids"); do s=$(wait_for vstat "$v"); [ "$s" = deleted ] || { echo "  volume $v: $s"; ok=0; }; done
 n=$(on "$CINDER_SSH" "n=0; for p in $files; do [ -e \$p ] && n=\$((n + 1)); done; echo \$n" | tail -1)
 echo "  volume files left on the share: ${n:-?} of $(words $files)"
