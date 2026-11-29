@@ -179,6 +179,15 @@ class VmstoreNfsDriver(nfs.NfsDriver):
                     generic group delete dropped those snapshot records
                     while VMstore kept the snapshots. Other group calls
                     still use Cinder's generic group code.
+                 - [VME-29]: revert_to_snapshot. A raw volume file is
+                    reverted by Cinder's generic copy (byte-exact). A file
+                    with a qcow2 header is refused before it is touched:
+                    that copy writes exactly the volume size and cut qcow2
+                    files short, losing the end of the disk. Replaces the
+                    NFS revert of Cinder builds that give NfsDriver
+                    RevertToSnapshotMixin, which needs a snapshot info file
+                    VMstore volumes never have and left every revert in
+                    error.
 
     """
 
@@ -883,6 +892,59 @@ class VmstoreNfsDriver(nfs.NfsDriver):
                   '%(reason)s', {'vol': volume.id, 'host': host['host'],
                                  'reason': reason})
         raise exception.VolumeMigrationFailed(reason=reason)
+
+    def revert_to_snapshot(self, context, volume, snapshot):
+        """Revert a raw volume with Cinder's generic copy; refuse qcow2.
+
+        There is no VMstore revert in the driver yet. For a raw file this
+        raises NotImplementedError, so Cinder runs its generic revert: a
+        temporary volume from the snapshot (a VMstore clone) copied over
+        the volume, exactly the volume size. That is the whole of a raw
+        file, and the result matched the snapshot byte for byte (lab, PCD
+        Aug P2). A qcow2 file is larger than the volume size, so the same
+        copy cut it short and the end of the disk was lost: a file with a
+        qcow2 header is refused before it is touched, and so is a file
+        whose format cannot be read. The header decides, not the recorded
+        format: a qcow2 file recorded raw would be cut the same way, and a
+        guest-written qcow2 header on a raw volume only costs a refusal.
+
+        Defining this also replaces the NFS revert that some Cinder builds
+        give NfsDriver (RevertToSnapshotMixin, PCD 2026.12). It reads a
+        snapshot info file VMstore volumes never have, so every revert
+        failed and left the volume in error (lab, PCD Dec).
+
+        A refused revert leaves the volume in error in Cinder with its file
+        unchanged; Cinder has no other state for a failed revert.
+
+        :param context: the request context
+        :param volume: the volume to revert
+        :param snapshot: its latest snapshot
+        :raises NotImplementedError: raw file, Cinder's generic revert runs
+        :raises VolumeDriverException: qcow2 or unreadable file, nothing
+                                       changed
+        """
+        path = os.path.join(self._local_volume_dir(volume),
+                            self.get_active_image_from_info(volume))
+        try:
+            file_format = self._qemu_img_info(path, volume.name).file_format
+        except Exception as error:
+            file_format = None
+            detail = _('its file format cannot be read (%s)') % error
+        else:
+            detail = _('its file is %s') % file_format
+        if file_format == 'raw':
+            LOG.info('Reverting raw volume %(vol)s to snapshot %(snap)s '
+                     'with Cinder\'s generic copy',
+                     {'vol': volume.id, 'snap': snapshot.id})
+            raise NotImplementedError()
+        msg = (_('Cannot revert volume %(vol)s to snapshot %(snap)s: '
+                 '%(detail)s. Only raw volume files can be reverted; '
+                 'Cinder\'s copy would cut a qcow2 file short. The volume '
+                 'file is unchanged; create a new volume from the snapshot '
+                 'instead.') % {'vol': volume.id, 'snap': snapshot.id,
+                                'detail': detail})
+        LOG.error(msg)
+        raise exception.VolumeDriverException(message=msg)
 
     def _format_for_copy(self, volume) -> str:
         """Format of a volume's file, for deciding whether to byte-copy it.

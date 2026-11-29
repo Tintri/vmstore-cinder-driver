@@ -1822,6 +1822,67 @@ class VmstoreNfsDriverMigrateVolumeTestCase(_ExtendTestBase):
         self.assertIs(
             False, self.driver._stats['pools'][0]['vmstore_qcow2_volumes'])
 
+
+class VmstoreNfsDriverRevertToSnapshotTestCase(_ExtendTestBase):
+    """revert_to_snapshot (VME-29).
+
+    Cinder's generic revert copies exactly the volume size: byte-exact for
+    a raw file, but it cut a qcow2 file short (lab, PCD Aug P2). Some Cinder
+    builds' NFS revert needs a snapshot info file and always failed (lab,
+    PCD Dec).
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.volume = self._volume(attachments=[])
+        self.snapshot = mock.Mock(id='snap-1')
+
+    def test_raw_file_goes_to_cinder_generic_copy(self):
+        self.mock_qemu_img_info.return_value = _img_info('raw', 10)
+
+        self.assertRaises(NotImplementedError, self.driver.revert_to_snapshot,
+                          None, self.volume, self.snapshot)
+
+        self.mock_qemu_img_info.assert_called_once_with(self.path, 'volume-1')
+        self.driver._execute.assert_not_called()
+
+    def test_qcow2_file_is_refused_before_it_is_touched(self):
+        self.mock_qemu_img_info.return_value = _img_info('qcow2', 10)
+
+        exc = self.assertRaises(exception.VolumeDriverException,
+                                self.driver.revert_to_snapshot,
+                                None, self.volume, self.snapshot)
+
+        self.assertIn('its file is qcow2', str(exc))
+        self.assertIn('snap-1', str(exc))
+        self.driver._execute.assert_not_called()
+
+    def test_qcow2_file_recorded_raw_is_refused(self):
+        """The header decides: a qcow2 file recorded raw would be cut too."""
+        self.mock_recorded_format.return_value = 'raw'
+        self.mock_qemu_img_info.return_value = _img_info('qcow2', 10)
+
+        self.assertRaises(exception.VolumeDriverException,
+                          self.driver.revert_to_snapshot,
+                          None, self.volume, self.snapshot)
+
+    def test_unreadable_file_is_refused(self):
+        self.mock_qemu_img_info.side_effect = (
+            exception.RemoteFSInvalidBackingFile(path=self.path,
+                                                 backing_file='x'))
+
+        exc = self.assertRaises(exception.VolumeDriverException,
+                                self.driver.revert_to_snapshot,
+                                None, self.volume, self.snapshot)
+
+        self.assertIn('cannot be read', str(exc))
+
+    def test_overrides_the_nfs_revert_of_the_parent_class(self):
+        """Never the parent's revert, which needs a snapshot info file."""
+        self.assertIn('revert_to_snapshot',
+                      vmstore_nfs.VmstoreNfsDriver.__dict__)
+
+
 class VmstoreNfsDriverTempCloneCleanupTestCase(_ExtendTestBase):
     """A failed create never leaves its temporary clone directory (VMTS-225).
 
