@@ -27,6 +27,7 @@ from cinder import context
 from cinder import exception
 from cinder.tests.unit import test
 from cinder.tests.unit.volume.drivers.vmstore import set_vmstore_overrides
+from cinder.tests.unit.volume.drivers.vmstore import SHARED_WITH_LIVE_FILE_ERROR
 from cinder.volume.drivers.vmstore import api
 from cinder.volume.drivers.vmstore import nfs as vmstore_nfs
 from cinder.volume.drivers.vmstore import options as vmstore_options
@@ -468,6 +469,57 @@ class VmstoreNfsDriverSnapshotTestCase(test.TestCase):
         self.assertIn('snapshot-1', str(exc))
         driver.vmstore.snapshots.delete.assert_called_once()
 
+    # VME-48: filesystem error 27035 (a live file still shares the
+    # snapshot) clears once that file is deleted. VMstore sends it as
+    # ERR-API-3107 with "its live VM is still present" in causeDetails.
+
+    def test_delete_snapshot_shared_with_live_file_is_busy_then_deleted(self):
+        driver = self._driver()
+        driver.vmstore.snapshots.delete.side_effect = [
+            api.VmstoreException(SHARED_WITH_LIVE_FILE_ERROR), None]
+        snapshot = self._snapshot(provider_id='array-uuid-1')
+
+        self.assertRaises(exception.SnapshotIsBusy,
+                          driver.delete_snapshot, snapshot)
+        # Once the live file is gone, the next delete removes it.
+        driver.delete_snapshot(snapshot)
+
+        self.assertEqual(
+            [mock.call('array-uuid-1', missing_ok=False)] * 2,
+            driver.vmstore.snapshots.delete.call_args_list)
+        driver.vmstore.snapshots.list.assert_not_called()
+
+    def test_delete_snapshot_live_file_reason_without_code_is_busy(self):
+        """The 27035 reason alone is enough, whatever the code."""
+        driver = self._driver()
+        body = {key: value for key, value in
+                SHARED_WITH_LIVE_FILE_ERROR.items() if key != 'code'}
+        error = api.VmstoreException(body)
+        self.assertNotEqual('ERR-API-3107', error.code)
+        driver.vmstore.snapshots.delete.side_effect = error
+
+        self.assertRaises(exception.SnapshotIsBusy, driver.delete_snapshot,
+                          self._snapshot(provider_id='array-uuid-1'))
+
+        driver.vmstore.snapshots.delete.assert_called_once()
+
+    def test_delete_volume_snapshots_goes_on_when_shared_with_live_file(self):
+        """delete_volume's snapshot cleanup logs 27035 and goes on."""
+        driver = self._driver()
+        driver.vmstore.snapshots.list.return_value = [
+            {'vmName': 'volume-id-1', 'uuid': {'uuid': 'array-uuid-1'}},
+            {'vmName': 'volume-id-1', 'uuid': {'uuid': 'array-uuid-2'}},
+        ]
+        driver.vmstore.snapshots.delete.side_effect = [
+            api.VmstoreException(SHARED_WITH_LIVE_FILE_ERROR), None]
+        volume = mock.Mock()
+        volume.name_id = 'volume-id-1'
+
+        driver._delete_volume_snapshots(volume)
+
+        driver.vmstore.snapshots.delete.assert_has_calls(
+            [mock.call('array-uuid-1'), mock.call('array-uuid-2')])
+
     def test_delete_snapshot_lookup_not_found_raises_with_context(self):
         """A NotFound on the lookup cannot tell us the snapshot is gone."""
         driver = self._driver()
@@ -576,6 +628,24 @@ class VmstoreNfsDriverSnapshotTestCase(test.TestCase):
             self.context, group_snapshot, members)
 
         # error makes Cinder raise before it destroys any record.
+        self.assertEqual({'status': 'error'}, model_update)
+        self.assertEqual([{'id': 'm1', 'status': 'deleted'},
+                          {'id': 'm2', 'status': 'available'}],
+                         snapshot_updates)
+
+    @mock.patch('cinder.objects.VolumeList.get_all')
+    def test_delete_group_snapshot_shared_with_live_file_keeps_member(
+            self, mock_get_all):
+        """VME-48: 27035 on a member keeps it available, like any 3107."""
+        driver = self._driver()
+        group_snapshot, members = self._group_snapshot()
+        mock_get_all.side_effect = self._volumes_from({})
+        driver.vmstore.snapshots.delete.side_effect = [
+            None, api.VmstoreException(SHARED_WITH_LIVE_FILE_ERROR)]
+
+        model_update, snapshot_updates = driver.delete_group_snapshot(
+            self.context, group_snapshot, members)
+
         self.assertEqual({'status': 'error'}, model_update)
         self.assertEqual([{'id': 'm1', 'status': 'deleted'},
                           {'id': 'm2', 'status': 'available'}],

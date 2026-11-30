@@ -37,8 +37,10 @@ spots.
   `_send_raw` (raw HTTP, no logic), `_check_error` (error translation), `_auth`
   (re-authentication).
 - `VmstoreCinderRefresh.create()` overrides base `create()` to call
-  `self.proxy._execute_strict(...)` — a dedicated method that raises immediately
-  on any error and uses the `refresh_retries` budget. No string checks anywhere.
+  `self.proxy._execute_strict(...)`, a dedicated method that sends one request
+  and raises on any error. No string checks anywhere. (3.0.10 gave it a
+  `refresh_retries` budget that it never used; VME-48 removed the loop, and
+  `vmstore_refresh_retry_count` is not read.)
 - Break circular import: `VmstoreProxy.__init__` receives `client_version` as a
   parameter; `nfs.py` passes `'Tintri-Cinder-Driver-%s' % self.VERSION` at
   instantiation. No `version.py` needed.

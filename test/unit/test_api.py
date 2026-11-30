@@ -21,6 +21,7 @@ import requests
 
 from cinder.tests.unit import test
 from cinder.tests.unit.volume.drivers.vmstore import set_vmstore_overrides
+from cinder.tests.unit.volume.drivers.vmstore import SHARED_WITH_LIVE_FILE_ERROR
 from cinder.volume.drivers.vmstore import api
 
 
@@ -360,6 +361,7 @@ class VmstoreProxyExecuteTestCase(test.TestCase):
         mock_conf.vmstore_rest_read_timeout = 300
         mock_conf.driver_ssl_cert_verify = False
         mock_conf.driver_ssl_cert_path = None
+        self.conf = mock_conf
         with mock.patch('requests.Session'):
             self.proxy = api.VmstoreProxy('nfs', 'b', mock_conf)
         # Disable backoff sleep in tests
@@ -417,6 +419,122 @@ class VmstoreProxyExecuteTestCase(test.TestCase):
         with mock.patch.object(self.proxy, '_send_raw', return_value=good_response):
             result = self.proxy._execute_strict('post', 'cinder/host/refresh')
         self.assertEqual({'status': 'ok'}, result)
+
+    # VME-48: _execute_strict sends one request. Its loop never retried.
+
+    def test_execute_strict_error_answer_sends_one_request(self):
+        bad = _make_response(500, {'code': 'ERR-API-0007',
+                                   'message': 'Internal error'})
+        with mock.patch.object(self.proxy, '_send_raw',
+                               return_value=bad) as send:
+            exc = self.assertRaises(
+                api.VmstoreException, self.proxy._execute_strict,
+                'post', 'cinder/host/refresh', {'volumeId': 'v1'})
+        self.assertEqual('ERR-API-0007', exc.code)
+        self.assertIn('Internal error', str(exc))
+        send.assert_called_once_with(
+            'post', 'cinder/host/refresh', {'volumeId': 'v1'})
+        self.proxy.delay.assert_not_called()
+        self.proxy.update_host.assert_not_called()
+
+    def test_execute_strict_no_answer_is_resource_not_found(self):
+        with mock.patch.object(
+                self.proxy, '_send_raw',
+                side_effect=requests.ConnectionError('refused')) as send:
+            exc = self.assertRaises(
+                api.VmstoreException, self.proxy._execute_strict,
+                'post', 'cinder/host/refresh')
+        self.assertEqual('RESOURCE_NOT_FOUND', exc.code)
+        self.assertIn('refused', str(exc))
+        send.assert_called_once()
+        self.proxy.delay.assert_not_called()
+        self.proxy.update_host.assert_not_called()
+
+    def test_execute_strict_does_not_log_in_again_on_401(self):
+        unauthorized = _make_response(401, {'code': 'ERR-API-0104',
+                                            'message': 'Invalid session'})
+        with mock.patch.object(self.proxy, '_send_raw',
+                               return_value=unauthorized) as send, \
+                mock.patch.object(self.proxy, '_auth') as auth:
+            exc = self.assertRaises(
+                api.VmstoreException, self.proxy._execute_strict,
+                'post', 'cinder/host/refresh')
+        self.assertEqual('ERR-API-0104', exc.code)
+        send.assert_called_once()
+        auth.assert_not_called()
+
+    def test_execute_strict_ignores_refresh_retry_count(self):
+        """One request whatever vmstore_refresh_retry_count says.
+
+        A negative count used to skip the loop: no request was sent and the
+        refresh failed.
+        """
+        good = _make_response(200, {'status': 'ok'})
+        for count in (-1, 0, 3):
+            self.conf.vmstore_refresh_retry_count = count
+            with mock.patch('requests.Session'):
+                proxy = api.VmstoreProxy('nfs', 'b', self.conf)
+            with mock.patch.object(proxy, '_send_raw',
+                                   return_value=good) as send:
+                result = proxy._execute_strict('post', 'cinder/host/refresh')
+            self.assertEqual({'status': 'ok'}, result, 'count %s' % count)
+            self.assertEqual(1, send.call_count, 'count %s' % count)
+
+
+class VmstoreSnapshotDeleteSharedTestCase(test.TestCase):
+    """VME-48: a snapshot a live file still shares (filesystem error 27035).
+
+    VMstore answers with ERR-API-3107 and the reason in causeDetails, so the
+    delete is not retried, like any 3107.
+    """
+
+    def setUp(self):
+        set_vmstore_overrides()
+        super(VmstoreSnapshotDeleteSharedTestCase, self).setUp()
+        mock_conf = mock.Mock()
+        mock_conf.vmstore_rest_protocol = 'https'
+        mock_conf.vmstore_rest_address = '192.168.1.1'
+        mock_conf.vmstore_rest_port = 443
+        mock_conf.vmstore_user = 'admin'
+        mock_conf.vmstore_password = 'secret'
+        mock_conf.vmstore_rest_retry_count = 2
+        mock_conf.vmstore_refresh_retry_count = 1
+        mock_conf.vmstore_rest_backoff_factor = 0
+        mock_conf.vmstore_rest_connect_timeout = 30
+        mock_conf.vmstore_rest_read_timeout = 300
+        mock_conf.driver_ssl_cert_verify = False
+        mock_conf.driver_ssl_cert_path = None
+        with mock.patch('requests.Session'):
+            self.proxy = api.VmstoreProxy('nfs', 'b', mock_conf)
+        self.proxy.delay = mock.Mock(return_value=0)
+        self.proxy.update_host = mock.Mock()
+        self.snapshots = api.VmstoreSnapshots(self.proxy)
+
+    def _delete_answered(self, body):
+        response = _make_response(500, body, method='DELETE')
+        with mock.patch.object(self.proxy, '_send_raw',
+                               return_value=response) as send:
+            exc = self.assertRaises(
+                api.VmstoreException, self.snapshots.delete,
+                'array-uuid-1', missing_ok=False)
+        return exc, send
+
+    def test_shared_with_live_file_is_raised_at_once(self):
+        exc, send = self._delete_answered(SHARED_WITH_LIVE_FILE_ERROR)
+
+        self.assertEqual('ERR-API-3107', exc.code)
+        self.assertIn('its live VM is still present', str(exc))
+        send.assert_called_once_with(
+            'delete', 'snapshot/array-uuid-1', 'array-uuid-1')
+        self.proxy.delay.assert_not_called()
+
+    def test_other_delete_error_is_retried(self):
+        """Contrast: a code that is not final uses the retry budget."""
+        exc, send = self._delete_answered(
+            {'code': 'ERR-API-0007', 'message': 'Internal error'})
+
+        self.assertEqual('ERR-API-0007', exc.code)
+        self.assertEqual(3, send.call_count)
 
 
 class VmstoreClonesNoRetryTestCase(test.TestCase):

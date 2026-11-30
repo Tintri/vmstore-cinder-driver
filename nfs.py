@@ -1209,9 +1209,12 @@ class VmstoreNfsDriver(nfs.NfsDriver):
     def _snapshot_in_use(error):
         """True if VMstore refused a snapshot delete because of clones.
 
-        ERR-API-3107 covers clones and leftover clone directories ("its live
-        VM is still present", "has younger or older siblings"); the text
-        check covers responses without the code.
+        VMstore answers a refused snapshot delete with ERR-API-3107 and the
+        reason in causeDetails. Clones and leftover clone directories give
+        "its live VM is still present" (filesystem error 27035, which clears
+        once the live file sharing the snapshot is deleted) or "has younger
+        or older siblings". The text check matches the 27035 reason
+        whatever the code.
         """
         return (error.code == 'ERR-API-3107'
                 or 'VM is still present' in str(error))

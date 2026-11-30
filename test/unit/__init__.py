@@ -29,3 +29,17 @@ def set_vmstore_overrides():
                       group='backend_defaults')
     CONF.set_override('vmstore_rest_address', 'fake_address',
                       group='backend_defaults')
+
+
+# VMstore's answer when its filesystem refuses a snapshot delete with error
+# 27035 (CANNOT_DELETE_SHARED_SNAPSHOT_WITH_LIVE_FILE): HTTP 500 with the
+# generic DELETE_SNAPSHOT_FAILED code and the reason in causeDetails. The
+# number 27035 is not in the answer (VME-48).
+SHARED_WITH_LIVE_FILE_ERROR = {
+    'typeId': 'com.tintri.api.rest.v310.dto.domain.beans.TintriError',
+    'code': 'ERR-API-3107',
+    'message': 'Delete snapshot failed.',
+    'causeDetails': ('Failed to delete snapshot (ID=array-uuid-1) of VM '
+                     'volume-1. Reason: Cannot delete the shared snapshot '
+                     'because its live VM is still present'),
+}
