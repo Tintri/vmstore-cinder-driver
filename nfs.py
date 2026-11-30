@@ -280,8 +280,9 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         NO LOCK NEEDED in the normal case - this is a read-only operation on
         the file system and concurrent connections can be initialized safely.
         The exception is a file smaller than the volume size (an online
-        extend that Nova did not apply); _reconcile_size_before_attach grows
-        it under the volume lock before the new consumer opens it.
+        extend that Nova did not apply, or an encrypted volume before its
+        first attach); _reconcile_size_before_attach grows it under the
+        volume lock before the new consumer opens it.
 
         :param volume: volume reference
         :param connector: connector reference
@@ -945,6 +946,12 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         format: a qcow2 file recorded raw would be cut the same way, and a
         guest-written qcow2 header on a raw volume only costs a refusal.
 
+        An encrypted volume always goes to the generic copy, whatever its
+        header says (see _volume_file_format). Its only qcow2 file is the
+        small placeholder Cinder creates before the first attach, which
+        holds no guest data and is shorter than the volume size, so the
+        copy takes all of it.
+
         Defining this also replaces the NFS revert that some Cinder builds
         give NfsDriver (RevertToSnapshotMixin, PCD 2026.12). It reads a
         snapshot info file VMstore volumes never have, so every revert
@@ -956,10 +963,17 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         :param context: the request context
         :param volume: the volume to revert
         :param snapshot: its latest snapshot
-        :raises NotImplementedError: raw file, Cinder's generic revert runs
+        :raises NotImplementedError: raw file or encrypted volume, Cinder's
+                                     generic revert runs
         :raises VolumeDriverException: qcow2 or unreadable file, nothing
                                        changed
         """
+        if volume.encryption_key_id is not None:
+            LOG.info('Reverting encrypted volume %(vol)s to snapshot '
+                     '%(snap)s with Cinder\'s generic copy; its file is '
+                     'handled as raw.',
+                     {'vol': volume.id, 'snap': snapshot.id})
+            raise NotImplementedError()
         path = os.path.join(self._local_volume_dir(volume),
                             self.get_active_image_from_info(volume))
         try:
@@ -988,7 +1002,8 @@ class VmstoreNfsDriver(nfs.NfsDriver):
 
         Uses the same rule as extend: raw wins if the probe, the record or
         an attachment says raw (a guest can write a qcow2 header into a raw
-        volume, never the reverse). Any doubt refuses the move.
+        volume, never the reverse), and an encrypted volume is always raw.
+        Any doubt refuses the move.
 
         :param volume: volume reference
         :returns: 'raw' or the probed format
@@ -1754,8 +1769,10 @@ class VmstoreNfsDriver(nfs.NfsDriver):
 
         LOG.debug('Remote clone task created: %s', task_id)
 
-        # Wait for the task to complete. If it does not, the array may still
-        # be writing the directory, so it is not removed here.
+        # Wait for the task to end in SUCCESS. A task that failed, was
+        # cancelled, cannot be read or does not end in time raises (VME-48).
+        # The directory is not removed here: unless the task is known to
+        # have ended, the array may still be writing it.
         timeout = self.configuration.vmstore_task_timeout
         poll_interval = self.configuration.vmstore_task_poll_interval
         try:
@@ -1904,7 +1921,13 @@ class VmstoreNfsDriver(nfs.NfsDriver):
     def _create_volume_from_snapshot_same_backend(self, volume, snapshot, lock_key):
         """Create volume from snapshot on the same backend.
 
-        Uses original logic for same-backend operations.
+        The VMstore snapshot is the one recorded in provider_id at create
+        (VME-48), as for delete. A snapshot without provider_id, created by
+        a driver before 3.0.12, is found by name. A clone failure with a
+        provider_id is raised naming that VMstore snapshot, never retried
+        with the name: VMstore answers a missing snapshot with the same
+        ERR-API-3206 as any other clone failure, and a snapshot found by
+        name would not be the one recorded at create.
 
         :param volume: reference of volume to be created
         :param snapshot: reference of source snapshot
@@ -1913,13 +1936,18 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         LOG.debug('Snapshot %(snap)s is on current backend',
                   {'snap': snapshot['name']})
 
-        # Use current proxy to find snapshot
-        snap_uuid = self._wait_for_snapshot(snapshot['name'])
-
-        if not snap_uuid:
-            msg = f'Snapshot {snapshot["name"]} not found after polling timeout'
-            LOG.error(msg)
-            raise api.VmstoreException(code='NotFound', message=msg)
+        provider_id = self._snapshot_provider_id(snapshot)
+        if provider_id:
+            snap_uuid = provider_id
+            LOG.debug('Snapshot %(snap)s is VMstore snapshot %(uuid)s '
+                      '(provider_id)',
+                      {'snap': snapshot['name'], 'uuid': snap_uuid})
+        else:
+            snap_uuid = self._wait_for_snapshot(snapshot['name'])
+            if not snap_uuid:
+                msg = f'Snapshot {snapshot["name"]} not found after polling timeout'
+                LOG.error(msg)
+                raise api.VmstoreException(code='NotFound', message=msg)
 
         # Create clone on current backend
         vmstore_subdir = self.nas_path.removeprefix(self.TINTRI_PATH_PREFIX)
@@ -1947,14 +1975,34 @@ class VmstoreNfsDriver(nfs.NfsDriver):
             {'snap': snapshot['name'], 'path': clone_path, 'lock': lock_key})
 
         # Use current backend's proxy to create the clone
-        self._clone_and_move(
-            functools.partial(self.vmstore.clones.create, payload),
-            temp_clone_dir, temp_clone_path, clone_destination)
+        try:
+            self._clone_and_move(
+                functools.partial(self.vmstore.clones.create, payload),
+                temp_clone_dir, temp_clone_path, clone_destination)
+        except api.VmstoreException as exc:
+            if not provider_id:
+                raise
+            raise self._provider_id_clone_error(snapshot, provider_id,
+                                                exc) from exc
 
         LOG.debug(
             'Clone renamed from %(src)s to %(dst)s with lock %(lock)s',
             {'src': temp_clone_path, 'dst': clone_destination,
              'lock': lock_key})
+
+    @staticmethod
+    def _provider_id_clone_error(snapshot, provider_id, error):
+        """Log and return a clone failure naming the recorded VMstore snapshot.
+
+        A provider_id whose VMstore snapshot is gone, for example deleted
+        out of band, fails here with VMstore's generic clone error.
+        """
+        msg = (f'Cannot clone VMstore snapshot {provider_id}, recorded in '
+               f'provider_id of snapshot {snapshot["name"]}: {error}. If '
+               f'that VMstore snapshot no longer exists, volumes cannot be '
+               f'created from this snapshot; delete it.')
+        LOG.error(msg)
+        return api.VmstoreException(code=error.code, message=msg)
 
     def create_cloned_volume(self, volume, src_vref):
         """Creates a clone of the specified volume.
@@ -2148,7 +2196,6 @@ class VmstoreNfsDriver(nfs.NfsDriver):
                             self.get_active_image_from_info(volume))
         info = self._qemu_img_info(path, volume.name)
         file_format = self._volume_file_format(volume, info.file_format)
-        self._refuse_encrypted_qcow2_resize(volume, file_format)
         if file_format not in ('raw', 'qcow2'):
             raise exception.ExtendVolumeError(
                 reason=_('Cannot extend volume %(vol)s with format '
@@ -2196,7 +2243,6 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         path = os.path.join(self._local_volume_dir(volume), volume.name)
         info = self._qemu_img_info(path, volume.name)
         file_format = self._volume_file_format(volume, info.file_format)
-        self._refuse_encrypted_qcow2_resize(volume, file_format)
 
         if file_format == 'raw':
             self._grow_volume_file(volume, path, 'raw', new_size, info)
@@ -2211,15 +2257,6 @@ class VmstoreNfsDriver(nfs.NfsDriver):
     def _volume_file_format(self, volume, probed_format: str) -> str:
         """Return the format to handle a volume file as.
 
-        Encrypted volumes (encryption_key_id set) are handled as their
-        probed format, as in 3.0.9; the raw-wins rule below does not apply
-        to them. Their guest only sees the decrypted payload, while the
-        start of the file, a qcow2 or LUKS header, is written by the host,
-        so the guest cannot forge the probe. Cinder creates an encrypted
-        volume as a qcow2 file with LUKS inside
-        (_create_encrypted_volume_file) but records the backend's format,
-        raw, so the rule would hand that qcow2 file to Nova as raw.
-
         qemu-img info probes data the guest can write: a guest can put a
         qcow2 header at the start of a raw volume, but cannot make a qcow2
         file look raw, because the qcow2 header is outside what the guest
@@ -2233,17 +2270,35 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         replaced with a raw one, and those volumes still carry that record
         (VMTS-252). It is never rewritten.
 
+        An encrypted volume (encryption_key_id set) is raw whatever the
+        probe or the record says. Cinder creates one as a small qcow2 file
+        with LUKS inside (_create_encrypted_volume_file). On attach, Nova's
+        cryptsetup isLuks check fails on that file and Nova luksFormats it
+        into a raw LUKS file of the file's current size (lab, PCD 2026.12).
+        So it is reported as raw, after _reconcile_size_before_attach has
+        grown the file to the volume size; reporting the probed qcow2 failed
+        that attach, and the next attach gave the guest a disk of the small
+        file's size. The record cannot decide: when vmstore_qcow2_volumes
+        was True, drivers before 3.0.12 left self.format at qcow2 after a
+        qcow2 create, so later encrypted volumes were recorded qcow2. The
+        guest only writes ciphertext inside the LUKS payload, so it cannot
+        put a qcow2 header at the start of the file; the only qcow2 an
+        encrypted volume file can be is Cinder's placeholder, which Nova
+        replaces on first attach. A raw LUKS file probes raw: Cinder's
+        qemu_img_info reports luks as raw.
+
         :param volume: volume reference
         :param probed_format: format reported by qemu-img info
         :returns: the format to handle the file as
         """
         if probed_format == 'raw':
             return 'raw'
-        if volume.encryption_key_id:
-            LOG.debug('Volume %(vol)s is encrypted; handling its file as '
-                      'the probed %(fmt)s.',
-                      {'vol': volume.id, 'fmt': probed_format})
-            return probed_format
+        if volume.encryption_key_id is not None:
+            LOG.info('Volume %(vol)s is encrypted and its file probes as '
+                     '%(fmt)s, the file Cinder creates before the first '
+                     'attach; handling it as raw.',
+                     {'vol': volume.id, 'fmt': probed_format})
+            return 'raw'
         sources = {'recorded': self._recorded_format(volume)}
         for attachment in volume.volume_attachment or []:
             if attachment.attach_status != fields.VolumeAttachStatus.ATTACHED:
@@ -2277,33 +2332,6 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         admin_metadata = objects.Volume.get_by_id(
             context.get_admin_context(), volume.id).admin_metadata
         return (admin_metadata or {}).get('format')
-
-    @staticmethod
-    def _refuse_encrypted_qcow2_resize(volume, file_format: str) -> None:
-        """Refuse to resize an encrypted qcow2 file, before touching it.
-
-        qemu-img resize must open the LUKS layer inside the file, which
-        needs the volume's key, and the driver does not fetch keys. Cinder's
-        NFS driver passes the recorded format (raw) instead: that grows the
-        file length but not the qcow2 virtual size, so Cinder reports a size
-        the guest never sees. Leaving an attached one to Nova does not help:
-        Nova's resize of an attached LUKS volume reads the payload offset
-        that qemu-img info reports for a raw LUKS file, and a qcow2 file
-        reports it elsewhere, so the resize fails there (Nova 2025.1).
-
-        An encrypted file that probes raw (a LUKS header at the start) is
-        grown like any raw file.
-
-        :param volume: volume reference
-        :param file_format: format the file is handled as
-        :raises ExtendVolumeError: encrypted qcow2 file
-        """
-        if volume.encryption_key_id and file_format == 'qcow2':
-            raise exception.ExtendVolumeError(
-                reason=_('Cannot extend volume %(vol)s: it is an encrypted '
-                         'qcow2 file, and resizing one needs its encryption '
-                         'key, which the driver does not use. The volume is '
-                         'unchanged.') % {'vol': volume.id})
 
     def _extend_attached_qcow2(self, volume, path: str, new_size: int,
                                info) -> None:
@@ -2513,6 +2541,10 @@ class VmstoreNfsDriver(nfs.NfsDriver):
 
         This happens when Nova skipped or failed the guest-side resize of an
         online extend (for example a qcow2 volume on a shut-off instance).
+        It also happens on the first attach of every encrypted volume, whose
+        file Cinder creates small and which is handled as raw whatever its
+        record says: growing it here (by file length) means Nova luksFormats
+        a file of the volume size (see _volume_file_format).
         It is only safe while no other consumer has the file open, so it is
         skipped if the volume has any attachment in the attached state.
 
@@ -2530,16 +2562,6 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         info = self._qemu_img_info(path, volume.name)
         actual = self._volume_file_size(path, file_format, info)
         if actual >= volume.size * units.Gi:
-            return
-        if volume.encryption_key_id and file_format == 'qcow2':
-            # Extends by earlier drivers grew only the file length.
-            LOG.warning('Volume %(vol)s is an encrypted qcow2 file of '
-                        'virtual size %(actual)s bytes, smaller than its '
-                        'size %(size)sG. Resizing it needs its encryption '
-                        'key, which the driver does not use; attaching it '
-                        'at its current size.',
-                        {'vol': volume.id, 'actual': actual,
-                         'size': volume.size})
             return
         if any(attachment.attach_status == fields.VolumeAttachStatus.ATTACHED
                for attachment in volume.volume_attachment or []):
