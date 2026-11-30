@@ -27,6 +27,7 @@ import ipaddress
 import time
 
 from cinder.volume import configuration as config
+from cinder.volume.drivers.vmstore import api
 from cinder.volume.drivers.vmstore import options
 
 CONF = cfg.CONF
@@ -239,29 +240,94 @@ def resolve_hostname(hostnameOrIp):
 
     return allIPs
 
-def wait_for_task_completion(vmstoreProxy, taskUuid, timeout=1800, poll_interval=5):
-    """Wait for the task to complete.
 
-    :param vmstoreProxy: Proxy for the VMstore
+# States of a VMstore task (GET task/<id>, v310 Task 'state'). QUEUED,
+# RUNNING and CANCEL_PENDING mean the task is still going; it has ended
+# ('jobDone' true) in SUCCESS, FAILED or CANCELLED.
+TASK_SUCCESS = 'SUCCESS'
+TASK_END_STATES = (TASK_SUCCESS, 'FAILED', 'CANCELLED')
+
+
+def _read_task(vmstoreProxy, taskUuid):
+    """Return the VMstore task, or raise TaskUnreadable.
+
+    The proxy has already retried the GET. An answer without 'state' or
+    'jobDone' does not say whether the task has ended, so it is unreadable
+    too.
+    """
+    try:
+        task = vmstoreProxy.tasks.getTaskById(taskUuid)
+    except Exception as exc:
+        reason = str(exc)
+    else:
+        if isinstance(task, dict) and ('state' in task or 'jobDone' in task):
+            return task
+        reason = f'unexpected answer {task!r}'
+    raise api.VmstoreException(
+        code='TaskUnreadable',
+        message=f'Cannot read VMstore task {taskUuid}: {reason}')
+
+
+def _task_failure(task):
+    """Return why an ended task did not succeed, or None if it succeeded.
+
+    VMstore describes a failure in 'error' (message, causeDetails) when it
+    recorded one, and in 'progressDescription', the task's last status.
+    """
+    state = task.get('state')
+    error = task.get('error')
+    if state == TASK_SUCCESS and not error:
+        return None
+    details = [f'state {state}']
+    if isinstance(error, dict):
+        for key in ('code', 'message', 'causeDetails'):
+            value = error.get(key)
+            if value and str(value) not in details:
+                details.append(str(value))
+    elif error:
+        details.append(str(error))
+    if task.get('progressDescription'):
+        details.append(str(task['progressDescription']))
+    return '; '.join(details)
+
+
+def wait_for_task_completion(vmstoreProxy, taskUuid, timeout=1800, poll_interval=5):
+    """Wait for a VMstore task to end, and raise unless it succeeded.
+
+    The task has ended when 'jobDone' is true or 'state' is SUCCESS, FAILED
+    or CANCELLED. It succeeded only in SUCCESS with no 'error'. Before
+    VME-48 any ended task counted as a success, and a task that could not
+    be read returned False, which the caller ignored.
+
+    :param vmstoreProxy: Proxy for the VMstore that runs the task
     :param taskUuid: UUID of the task
     :param timeout: Timeout in seconds, default is 30 minutes
     :param poll_interval: Poll interval in seconds, default is 5 seconds
-    :returns: True if the task completed successfully, False otherwise
+    :returns: the task as last read
+    :raises VmstoreException: code TaskFailed if the task ended in another
+        state or reports an error, TaskUnreadable if it cannot be read,
+        TaskTimeout if it has not ended within timeout seconds
     """
     if not vmstoreProxy or not taskUuid:
-        return False
+        raise api.VmstoreException(
+            code='TaskUnreadable',
+            message=f'Cannot read VMstore task {taskUuid!r}: no task ID '
+                    f'or no VMstore')
 
-    task = vmstoreProxy.tasks.getTaskById(taskUuid)
-    if not task:
-        return False
-
+    task = _read_task(vmstoreProxy, taskUuid)
     deadline = time.monotonic() + timeout
-    while not task['jobDone']:
+    while not (task.get('jobDone') or task.get('state') in TASK_END_STATES):
         if time.monotonic() >= deadline:
-            raise Exception(
-                f"Task {taskUuid} did not complete within the timeout "
-                f"period of {timeout} seconds")
+            raise api.VmstoreException(
+                code='TaskTimeout',
+                message=f'VMstore task {taskUuid} did not end within '
+                        f'{timeout} seconds (state {task.get("state")})')
         time.sleep(poll_interval)
-        task = vmstoreProxy.tasks.getTaskById(taskUuid)
+        task = _read_task(vmstoreProxy, taskUuid)
 
-    return True
+    failure = _task_failure(task)
+    if failure:
+        raise api.VmstoreException(
+            code='TaskFailed',
+            message=f'VMstore task {taskUuid} did not succeed: {failure}')
+    return task

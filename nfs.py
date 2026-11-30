@@ -1651,8 +1651,10 @@ class VmstoreNfsDriver(nfs.NfsDriver):
 
         LOG.debug('Remote clone task created: %s', task_id)
 
-        # Wait for the task to complete. If it does not, the array may still
-        # be writing the directory, so it is not removed here.
+        # Wait for the task to end in SUCCESS. A task that failed, was
+        # cancelled, cannot be read or does not end in time raises (VME-48).
+        # The directory is not removed here: unless the task is known to
+        # have ended, the array may still be writing it.
         timeout = self.configuration.vmstore_task_timeout
         poll_interval = self.configuration.vmstore_task_poll_interval
         try:
@@ -1801,7 +1803,13 @@ class VmstoreNfsDriver(nfs.NfsDriver):
     def _create_volume_from_snapshot_same_backend(self, volume, snapshot, lock_key):
         """Create volume from snapshot on the same backend.
 
-        Uses original logic for same-backend operations.
+        The VMstore snapshot is the one recorded in provider_id at create
+        (VME-48), as for delete. A snapshot without provider_id, created by
+        a driver before 3.0.12, is found by name. A clone failure with a
+        provider_id is raised naming that VMstore snapshot, never retried
+        with the name: VMstore answers a missing snapshot with the same
+        ERR-API-3206 as any other clone failure, and a snapshot found by
+        name would not be the one recorded at create.
 
         :param volume: reference of volume to be created
         :param snapshot: reference of source snapshot
@@ -1810,13 +1818,18 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         LOG.debug('Snapshot %(snap)s is on current backend',
                   {'snap': snapshot['name']})
 
-        # Use current proxy to find snapshot
-        snap_uuid = self._wait_for_snapshot(snapshot['name'])
-
-        if not snap_uuid:
-            msg = f'Snapshot {snapshot["name"]} not found after polling timeout'
-            LOG.error(msg)
-            raise api.VmstoreException(code='NotFound', message=msg)
+        provider_id = self._snapshot_provider_id(snapshot)
+        if provider_id:
+            snap_uuid = provider_id
+            LOG.debug('Snapshot %(snap)s is VMstore snapshot %(uuid)s '
+                      '(provider_id)',
+                      {'snap': snapshot['name'], 'uuid': snap_uuid})
+        else:
+            snap_uuid = self._wait_for_snapshot(snapshot['name'])
+            if not snap_uuid:
+                msg = f'Snapshot {snapshot["name"]} not found after polling timeout'
+                LOG.error(msg)
+                raise api.VmstoreException(code='NotFound', message=msg)
 
         # Create clone on current backend
         vmstore_subdir = self.nas_path.removeprefix(self.TINTRI_PATH_PREFIX)
@@ -1844,14 +1857,34 @@ class VmstoreNfsDriver(nfs.NfsDriver):
             {'snap': snapshot['name'], 'path': clone_path, 'lock': lock_key})
 
         # Use current backend's proxy to create the clone
-        self._clone_and_move(
-            functools.partial(self.vmstore.clones.create, payload),
-            temp_clone_dir, temp_clone_path, clone_destination)
+        try:
+            self._clone_and_move(
+                functools.partial(self.vmstore.clones.create, payload),
+                temp_clone_dir, temp_clone_path, clone_destination)
+        except api.VmstoreException as exc:
+            if not provider_id:
+                raise
+            raise self._provider_id_clone_error(snapshot, provider_id,
+                                                exc) from exc
 
         LOG.debug(
             'Clone renamed from %(src)s to %(dst)s with lock %(lock)s',
             {'src': temp_clone_path, 'dst': clone_destination,
              'lock': lock_key})
+
+    @staticmethod
+    def _provider_id_clone_error(snapshot, provider_id, error):
+        """Log and return a clone failure naming the recorded VMstore snapshot.
+
+        A provider_id whose VMstore snapshot is gone, for example deleted
+        out of band, fails here with VMstore's generic clone error.
+        """
+        msg = (f'Cannot clone VMstore snapshot {provider_id}, recorded in '
+               f'provider_id of snapshot {snapshot["name"]}: {error}. If '
+               f'that VMstore snapshot no longer exists, volumes cannot be '
+               f'created from this snapshot; delete it.')
+        LOG.error(msg)
+        return api.VmstoreException(code=error.code, message=msg)
 
     def create_cloned_volume(self, volume, src_vref):
         """Creates a clone of the specified volume.
