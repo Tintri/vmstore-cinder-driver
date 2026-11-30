@@ -27,6 +27,8 @@ from cinder import context
 from cinder import exception
 from cinder.tests.unit import test
 from cinder.tests.unit.volume.drivers.vmstore import set_vmstore_overrides
+from cinder.tests.unit.volume.drivers.vmstore import FILESYSTEM_NOT_RUNNING_ERROR
+from cinder.tests.unit.volume.drivers.vmstore import SHARED_WITH_LIVE_FILE_ERROR
 from cinder.volume.drivers.vmstore import api
 from cinder.volume.drivers.vmstore import nfs as vmstore_nfs
 from cinder.volume.drivers.vmstore import options as vmstore_options
@@ -631,6 +633,119 @@ class VmstoreNfsDriverSnapshotTestCase(test.TestCase):
         self.assertIn('snapshot-1', str(exc))
         driver.vmstore.snapshots.delete.assert_called_once()
 
+    # VME-48: filesystem error 27035 (a live file still shares the
+    # snapshot) clears once that file is deleted. VMstore sends it as
+    # ERR-API-3107 with "its live VM is still present" in causeDetails.
+
+    def test_delete_snapshot_shared_with_live_file_is_busy_then_deleted(self):
+        driver = self._driver()
+        driver.vmstore.snapshots.delete.side_effect = [
+            api.VmstoreException(SHARED_WITH_LIVE_FILE_ERROR), None]
+        snapshot = self._snapshot(provider_id='array-uuid-1')
+
+        self.assertRaises(exception.SnapshotIsBusy,
+                          driver.delete_snapshot, snapshot)
+        # Once the live file is gone, the next delete removes it.
+        driver.delete_snapshot(snapshot)
+
+        self.assertEqual(
+            [mock.call('array-uuid-1', missing_ok=False)] * 2,
+            driver.vmstore.snapshots.delete.call_args_list)
+        driver.vmstore.snapshots.list.assert_not_called()
+
+    def test_delete_snapshot_live_file_reason_without_code_is_busy(self):
+        """The 27035 reason alone is enough, whatever the code."""
+        driver = self._driver()
+        body = {key: value for key, value in
+                SHARED_WITH_LIVE_FILE_ERROR.items() if key != 'code'}
+        error = api.VmstoreException(body)
+        self.assertNotEqual('ERR-API-3107', error.code)
+        driver.vmstore.snapshots.delete.side_effect = error
+
+        self.assertRaises(exception.SnapshotIsBusy, driver.delete_snapshot,
+                          self._snapshot(provider_id='array-uuid-1'))
+
+        driver.vmstore.snapshots.delete.assert_called_once()
+
+    def test_delete_volume_snapshots_goes_on_when_shared_with_live_file(self):
+        """delete_volume's snapshot cleanup logs 27035 and goes on."""
+        driver = self._driver()
+        driver.vmstore.snapshots.list.return_value = [
+            {'vmName': 'volume-id-1', 'uuid': {'uuid': 'array-uuid-1'}},
+            {'vmName': 'volume-id-1', 'uuid': {'uuid': 'array-uuid-2'}},
+        ]
+        driver.vmstore.snapshots.delete.side_effect = [
+            api.VmstoreException(SHARED_WITH_LIVE_FILE_ERROR), None]
+        volume = mock.Mock()
+        volume.name_id = 'volume-id-1'
+
+        with mock.patch.object(vmstore_nfs, 'LOG') as log:
+            driver._delete_volume_snapshots(volume)
+
+        driver.vmstore.snapshots.delete.assert_has_calls(
+            [mock.call('array-uuid-1'), mock.call('array-uuid-2')])
+        self.assertEqual(
+            ['Could not delete VMstore snapshot array-uuid-1 of volume '
+             'volume-id-1 (Cannot delete the shared snapshot because its live '
+             'VM is still present); deleting the volume anyway, the snapshot '
+             'stays on VMstore.'],
+            self._warnings(log))
+
+    # VME-48: the busy message and the related log lines quote VMstore's
+    # reason, whatever it is, not only "delete the volumes first".
+
+    @staticmethod
+    def _warnings(log):
+        """The text of each LOG.warning call."""
+        return [call.args[0] % call.args[1] if len(call.args) > 1
+                else call.args[0] for call in log.warning.call_args_list]
+
+    def _busy_message(self, answer):
+        driver = self._driver()
+        driver.vmstore.snapshots.delete.side_effect = (
+            api.VmstoreException(answer))
+        with mock.patch.object(vmstore_nfs, 'LOG') as log:
+            exc = self.assertRaises(
+                exception.SnapshotIsBusy, driver.delete_snapshot,
+                self._snapshot(provider_id='array-uuid-1'))
+        # The same text goes to the log and to the exception.
+        self.assertEqual([str(exc)], self._warnings(log))
+        driver.vmstore.snapshots.delete.assert_called_once()
+        return str(exc)
+
+    def test_delete_snapshot_busy_message_quotes_shared_snapshot_reason(self):
+        self.assertEqual(
+            'VMstore refused to delete snapshot array-uuid-1 for Cinder '
+            'snapshot snapshot-1 (Cannot delete the shared snapshot because '
+            'its live VM is still present). If volumes were created from '
+            'this snapshot, delete them first; otherwise retry the delete '
+            'later.',
+            self._busy_message(SHARED_WITH_LIVE_FILE_ERROR))
+
+    def test_delete_snapshot_busy_message_quotes_transient_reason(self):
+        msg = self._busy_message(FILESYSTEM_NOT_RUNNING_ERROR)
+        self.assertIn('snapshot array-uuid-1 for Cinder snapshot snapshot-1 '
+                      '(Filesystem is not running. Please retry).', msg)
+        self.assertIn('otherwise retry the delete later', msg)
+
+    def test_delete_volume_snapshots_log_quotes_transient_reason(self):
+        driver = self._driver()
+        driver.vmstore.snapshots.list.return_value = [
+            {'vmName': 'volume-id-1', 'uuid': {'uuid': 'array-uuid-1'}}]
+        driver.vmstore.snapshots.delete.side_effect = api.VmstoreException(
+            FILESYSTEM_NOT_RUNNING_ERROR)
+        volume = mock.Mock()
+        volume.name_id = 'volume-id-1'
+
+        with mock.patch.object(vmstore_nfs, 'LOG') as log:
+            driver._delete_volume_snapshots(volume)
+
+        self.assertEqual(
+            ['Could not delete VMstore snapshot array-uuid-1 of volume '
+             'volume-id-1 (Filesystem is not running. Please retry); '
+             'deleting the volume anyway, the snapshot stays on VMstore.'],
+            self._warnings(log))
+
     def test_delete_snapshot_lookup_not_found_raises_with_context(self):
         """A NotFound on the lookup cannot tell us the snapshot is gone."""
         driver = self._driver()
@@ -743,6 +858,44 @@ class VmstoreNfsDriverSnapshotTestCase(test.TestCase):
         self.assertEqual([{'id': 'm1', 'status': 'deleted'},
                           {'id': 'm2', 'status': 'available'}],
                          snapshot_updates)
+
+    @mock.patch('cinder.objects.VolumeList.get_all')
+    def test_delete_group_snapshot_shared_with_live_file_keeps_member(
+            self, mock_get_all):
+        """VME-48: 27035 on a member keeps it available, like any 3107."""
+        driver = self._driver()
+        group_snapshot, members = self._group_snapshot()
+        mock_get_all.side_effect = self._volumes_from({})
+        driver.vmstore.snapshots.delete.side_effect = [
+            None, api.VmstoreException(SHARED_WITH_LIVE_FILE_ERROR)]
+
+        model_update, snapshot_updates = driver.delete_group_snapshot(
+            self.context, group_snapshot, members)
+
+        self.assertEqual({'status': 'error'}, model_update)
+        self.assertEqual([{'id': 'm1', 'status': 'deleted'},
+                          {'id': 'm2', 'status': 'available'}],
+                         snapshot_updates)
+
+    @mock.patch('cinder.objects.VolumeList.get_all')
+    def test_delete_group_snapshot_busy_member_log_quotes_reason(
+            self, mock_get_all):
+        """VME-48: the member line says why VMstore kept the snapshot."""
+        driver = self._driver()
+        group_snapshot, members = self._group_snapshot()
+        mock_get_all.side_effect = self._volumes_from({})
+        driver.vmstore.snapshots.delete.side_effect = [
+            None, api.VmstoreException(SHARED_WITH_LIVE_FILE_ERROR)]
+
+        with mock.patch.object(vmstore_nfs, 'LOG') as log:
+            driver.delete_group_snapshot(self.context, group_snapshot, members)
+
+        group_lines = [line for line in self._warnings(log)
+                       if line.startswith('Group snapshot gsnap-1')]
+        self.assertEqual(1, len(group_lines))
+        self.assertIn('snapshot m2 stays available', group_lines[0])
+        self.assertIn('(Cannot delete the shared snapshot because its live '
+                      'VM is still present)', group_lines[0])
 
     @mock.patch('cinder.objects.VolumeList.get_all')
     def test_delete_group_snapshot_other_failure_marks_member_error(

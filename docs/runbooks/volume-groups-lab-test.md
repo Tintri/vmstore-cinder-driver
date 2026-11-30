@@ -29,7 +29,8 @@ path works on a VMstore backend, including what is left on the array.
 **Format record.** The driver hands a file to Nova as raw when its format record (`admin_metadata['format']`) or the file says raw, otherwise as the file's own format, so a volume with no record is used in its real format (clones of qcow2 volumes have none, by design since 3.0.11). A check passes when the record is absent (`record=None`) or equals the file's format, and fails on a contradiction: `raw` on a qcow2 file, or a stale `qcow2` on a raw file.
 
 **Why G8 matters.** VMstore refuses to delete a snapshot that volumes created from it still
-use (ERR-API-3107), and since VME-34 the driver reports that as `SnapshotIsBusy` so Cinder
+use (ERR-API-3107; the reason "its live VM is still present" is filesystem error 27035),
+and since VME-34 the driver reports that as `SnapshotIsBusy` so Cinder
 keeps the snapshot. Cinder's generic group code catches `SnapshotIsBusy`, marks the member
 `available`, and then destroys every member record and the group snapshot anyway (read in
 upstream `cinder/volume/manager.py`, `_delete_group_snapshot_generic` and
@@ -138,7 +139,7 @@ with your `PREFIX`.
 | G1 `group error` | Look for `No valid backend` in the scheduler log: the group type must not have `consistent_group_snapshot_enabled` (the driver reports it False). |
 | G3 member snapshot `on VMstore: 0` | The driver did not record the VMstore snapshot; compare with the snapshot delete suite (`docs/runbooks/snapshot-delete-lab-test.md`). |
 | G8 `orphaned on the array` | The driver has no `delete_group_snapshot` (3.0.12 before the VME-38 guard, or older); see "Why G8 matters". Cleanup removes the snapshots. |
-| G8 refused but G9 fails on the group snapshot | VMstore still refuses a member snapshot after the groups made from it were deleted. Look for `ERR-API-3107` in the cinder-volume log and for clone directories left on the share. |
+| G8 refused but G9 fails on the group snapshot | VMstore still refuses a member snapshot after the groups made from it were deleted. Look for `ERR-API-3107` in the cinder-volume log (with "its live VM is still present", filesystem error 27035, a live file still shares the snapshot) and for clone directories left on the share. |
 | `REFUSED snapshot ... not <PREFIX>-*` in cleanup | A member snapshot was not named after its group snapshot; delete it on VMstore by hand after checking it belongs to the run. |
 
 ## Run history
