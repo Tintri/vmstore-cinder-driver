@@ -116,6 +116,106 @@ class GetKeystoneHostnameTestCase(test.TestCase):
         mock_conf.keystone_authtoken.auth_url.assert_not_called()
 
 
+class _BackendGroup(object):
+    """A CONF section; nas_host None means the option is not registered."""
+
+    def __init__(self, nas_host=None):
+        self._nas_host = nas_host
+
+    @property
+    def nas_host(self):
+        if self._nas_host is None:
+            raise utils.cfg.NoSuchOptError('nas_host')
+        return self._nas_host
+
+
+class FindBackendConfigByNasHostTestCase(test.TestCase):
+    """Test cases for find_backend_config_by_nas_host (VME-48)."""
+
+    def setUp(self):
+        set_vmstore_overrides()
+        super(FindBackendConfigByNasHostTestCase, self).setUp()
+        self.conf = mock.MagicMock()
+        self.sections = {}
+        self.conf.__getitem__.side_effect = self._section
+        patcher = mock.patch.object(utils, 'CONF', self.conf)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        configuration = mock.patch.object(utils.config, 'Configuration')
+        self.mock_configuration = configuration.start()
+        self.addCleanup(configuration.stop)
+
+    def _section(self, name):
+        if name not in self.sections:
+            raise utils.cfg.NoSuchOptError(name)
+        return self.sections[name]
+
+    def _backends(self, **sections):
+        self.sections = sections
+        self.conf.enabled_backends = list(sections)
+
+    def test_returns_the_matching_section(self):
+        self._backends(a=_BackendGroup('192.168.1.1'),
+                       b=_BackendGroup('192.168.1.2'))
+
+        result = utils.find_backend_config_by_nas_host('192.168.1.2')
+
+        self.assertEqual(self.mock_configuration.return_value, result)
+        self.mock_configuration.assert_called_once_with(
+            utils.options.VMSTORE_NFS_OPTS, config_group='b')
+
+    def test_returns_the_first_of_two_matches(self):
+        self._backends(a=_BackendGroup('192.168.1.2'),
+                       b=_BackendGroup('192.168.1.2'))
+
+        utils.find_backend_config_by_nas_host('192.168.1.2')
+
+        self.mock_configuration.assert_called_once_with(
+            utils.options.VMSTORE_NFS_OPTS, config_group='a')
+
+    def test_matches_the_string_exactly(self):
+        """No address normalisation: '[2001:db8::10]' is not '2001:db8::10'."""
+        self._backends(a=_BackendGroup('[2001:db8::10]'))
+
+        self.assertIsNone(utils.find_backend_config_by_nas_host('2001:db8::10'))
+        self.assertIsNotNone(
+            utils.find_backend_config_by_nas_host('[2001:db8::10]'))
+
+    def test_no_match_returns_none(self):
+        self._backends(a=_BackendGroup('192.168.1.1'))
+
+        self.assertIsNone(
+            utils.find_backend_config_by_nas_host('192.168.1.2'))
+        self.mock_configuration.assert_not_called()
+
+    def test_section_without_nas_host_is_skipped(self):
+        """A non-NFS backend has no nas_host option."""
+        self._backends(rbd=_BackendGroup(), b=_BackendGroup('192.168.1.2'))
+
+        utils.find_backend_config_by_nas_host('192.168.1.2')
+
+        self.mock_configuration.assert_called_once_with(
+            utils.options.VMSTORE_NFS_OPTS, config_group='b')
+
+    def test_section_with_no_registered_options_is_skipped(self):
+        self._backends(b=_BackendGroup('192.168.1.2'))
+        self.conf.enabled_backends = ['unregistered', 'b']
+
+        utils.find_backend_config_by_nas_host('192.168.1.2')
+
+        self.mock_configuration.assert_called_once_with(
+            utils.options.VMSTORE_NFS_OPTS, config_group='b')
+
+    def test_missing_or_empty_enabled_backends_returns_none(self):
+        """Without enabled_backends there is no other section to find."""
+        for enabled_backends in (None, []):
+            self.conf.enabled_backends = enabled_backends
+
+            self.assertIsNone(
+                utils.find_backend_config_by_nas_host('192.168.1.2'))
+        self.mock_configuration.assert_not_called()
+
+
 class EnsureKeystoneOptsTestCase(test.TestCase):
     """Test cases for _ensure_keystone_opts function."""
 

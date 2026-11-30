@@ -398,21 +398,31 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         LOG.warning('Snapshot %(name)s not found after %(timeout)s seconds', {'name': snapshot_name, 'timeout': timeout})
         return None
 
-    def _parse_provider_location(self, provider_location):
-        """Parse provider_location to extract nas_host and nas_path.
+    @staticmethod
+    def _parse_provider_location(provider_location):
+        """Split a provider_location into its nas_host and export path.
 
-        :param provider_location: String in format "host:/path"
-        :returns: Tuple of (nas_host, nas_path) or (None, None) if invalid
+        create_volume writes provider_location as '<nas_host>:<share path>'
+        with the configured strings, and the share path starts with '/'.
+        So the host ends at the first ':/'. That keeps the colons of an
+        IPv6 nas_host, bracketed ('[2001:db8::10]:/share') or not, in the host
+        part. The host is returned exactly as written, brackets included,
+        to be compared with the nas_host strings in the configuration.
+
+        :param provider_location: string in the form 'host:/path'
+        :returns: tuple (nas_host, nas_path), or (None, None) if it cannot
+                  be split: no ':/', an empty host, or a host with an
+                  unbalanced '[' or ']'
         """
         if not provider_location:
             return None, None
 
-        parts = provider_location.split(':', 1)
-        if len(parts) != 2:
-            LOG.warning('Invalid provider_location format: %s', provider_location)
+        host, sep, path = provider_location.partition(':/')
+        if (not sep or not host
+                or host.startswith('[') != host.endswith(']')):
             return None, None
 
-        return parts[0], parts[1]
+        return host, '/' + path
 
     def _get_source_backend_info(self, snapshot):
         """Get backend configuration and share info for snapshot's source volume.
@@ -430,8 +440,12 @@ class VmstoreNfsDriver(nfs.NfsDriver):
             source_volume.provider_location)
 
         if not source_nas_host:
-            LOG.error('Failed to parse provider_location: %s',
-                      source_volume.provider_location)
+            LOG.warning('Snapshot %(snap)s source volume has a '
+                        'provider_location %(loc)s that is not '
+                        '<nas_host>:/<path>; treating the snapshot as one '
+                        'on this backend.',
+                        {'snap': snapshot['name'],
+                         'loc': source_volume.provider_location})
             return None, None
 
         # If source is on current backend, no cross-backend handling needed
@@ -444,8 +458,13 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         backend_config = utils.find_backend_config_by_nas_host(source_nas_host)
 
         if not backend_config:
-            LOG.error('No backend configuration found for nas_host %(host)s',
-                      {'host': source_nas_host})
+            LOG.warning('Snapshot %(snap)s source volume is on nas_host '
+                        '%(host)s, which is not this backend (%(own)s) and '
+                        'not the nas_host of any section in '
+                        'enabled_backends; treating the snapshot as one on '
+                        'this backend.',
+                        {'snap': snapshot['name'], 'host': source_nas_host,
+                         'own': self.nas_host})
             return None, None
 
         source_share = '%(host)s:%(path)s' % {
@@ -2099,6 +2118,7 @@ class VmstoreNfsDriver(nfs.NfsDriver):
                             self.get_active_image_from_info(volume))
         info = self._qemu_img_info(path, volume.name)
         file_format = self._volume_file_format(volume, info.file_format)
+        self._refuse_encrypted_qcow2_resize(volume, file_format)
         if file_format not in ('raw', 'qcow2'):
             raise exception.ExtendVolumeError(
                 reason=_('Cannot extend volume %(vol)s with format '
@@ -2146,6 +2166,7 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         path = os.path.join(self._local_volume_dir(volume), volume.name)
         info = self._qemu_img_info(path, volume.name)
         file_format = self._volume_file_format(volume, info.file_format)
+        self._refuse_encrypted_qcow2_resize(volume, file_format)
 
         if file_format == 'raw':
             self._grow_volume_file(volume, path, 'raw', new_size, info)
@@ -2159,6 +2180,15 @@ class VmstoreNfsDriver(nfs.NfsDriver):
 
     def _volume_file_format(self, volume, probed_format: str) -> str:
         """Return the format to handle a volume file as.
+
+        Encrypted volumes (encryption_key_id set) are handled as their
+        probed format, as in 3.0.9; the raw-wins rule below does not apply
+        to them. Their guest only sees the decrypted payload, while the
+        start of the file, a qcow2 or LUKS header, is written by the host,
+        so the guest cannot forge the probe. Cinder creates an encrypted
+        volume as a qcow2 file with LUKS inside
+        (_create_encrypted_volume_file) but records the backend's format,
+        raw, so the rule would hand that qcow2 file to Nova as raw.
 
         qemu-img info probes data the guest can write: a guest can put a
         qcow2 header at the start of a raw volume, but cannot make a qcow2
@@ -2179,6 +2209,11 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         """
         if probed_format == 'raw':
             return 'raw'
+        if volume.encryption_key_id:
+            LOG.debug('Volume %(vol)s is encrypted; handling its file as '
+                      'the probed %(fmt)s.',
+                      {'vol': volume.id, 'fmt': probed_format})
+            return probed_format
         sources = {'recorded': self._recorded_format(volume)}
         for attachment in volume.volume_attachment or []:
             if attachment.attach_status != fields.VolumeAttachStatus.ATTACHED:
@@ -2212,6 +2247,33 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         admin_metadata = objects.Volume.get_by_id(
             context.get_admin_context(), volume.id).admin_metadata
         return (admin_metadata or {}).get('format')
+
+    @staticmethod
+    def _refuse_encrypted_qcow2_resize(volume, file_format: str) -> None:
+        """Refuse to resize an encrypted qcow2 file, before touching it.
+
+        qemu-img resize must open the LUKS layer inside the file, which
+        needs the volume's key, and the driver does not fetch keys. Cinder's
+        NFS driver passes the recorded format (raw) instead: that grows the
+        file length but not the qcow2 virtual size, so Cinder reports a size
+        the guest never sees. Leaving an attached one to Nova does not help:
+        Nova's resize of an attached LUKS volume reads the payload offset
+        that qemu-img info reports for a raw LUKS file, and a qcow2 file
+        reports it elsewhere, so the resize fails there (Nova 2025.1).
+
+        An encrypted file that probes raw (a LUKS header at the start) is
+        grown like any raw file.
+
+        :param volume: volume reference
+        :param file_format: format the file is handled as
+        :raises ExtendVolumeError: encrypted qcow2 file
+        """
+        if volume.encryption_key_id and file_format == 'qcow2':
+            raise exception.ExtendVolumeError(
+                reason=_('Cannot extend volume %(vol)s: it is an encrypted '
+                         'qcow2 file, and resizing one needs its encryption '
+                         'key, which the driver does not use. The volume is '
+                         'unchanged.') % {'vol': volume.id})
 
     def _extend_attached_qcow2(self, volume, path: str, new_size: int,
                                info) -> None:
@@ -2438,6 +2500,16 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         info = self._qemu_img_info(path, volume.name)
         actual = self._volume_file_size(path, file_format, info)
         if actual >= volume.size * units.Gi:
+            return
+        if volume.encryption_key_id and file_format == 'qcow2':
+            # Extends by earlier drivers grew only the file length.
+            LOG.warning('Volume %(vol)s is an encrypted qcow2 file of '
+                        'virtual size %(actual)s bytes, smaller than its '
+                        'size %(size)sG. Resizing it needs its encryption '
+                        'key, which the driver does not use; attaching it '
+                        'at its current size.',
+                        {'vol': volume.id, 'actual': actual,
+                         'size': volume.size})
             return
         if any(attachment.attach_status == fields.VolumeAttachStatus.ATTACHED
                for attachment in volume.volume_attachment or []):
