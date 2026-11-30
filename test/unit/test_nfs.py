@@ -776,12 +776,16 @@ class VmstoreNfsDriverSnapshotTestCase(test.TestCase):
                     None, 'Failed to establish a new connection: '
                           '[Errno 111] Connection refused')))
         driver.vmstore.session.request.side_effect = refused
+        volume_id = '0a9c3a0e-5d1b-4c6e-9f2a-7b1d2c3e4f50'
         volume = mock.Mock(provider_location='192.168.1.1:/tintri/test_share',
-                           name_id='volume-id-1')
-        volume.name = 'volume-volume-id-1'
+                           id=volume_id, name_id=volume_id)
+        volume.name = 'volume-%s' % volume_id
 
-        with mock.patch.object(driver, '_local_path_volume_info',
-                               return_value='/mnt/vmstore/h/v.info'), \
+        # Cinder has no snapshots of the volume, for code that asks.
+        with mock.patch('cinder.objects.SnapshotList.get_all_for_volume',
+                        return_value=[]), \
+                mock.patch.object(driver, '_local_path_volume_info',
+                                  return_value='/mnt/vmstore/h/v.info'), \
                 mock.patch.object(driver, '_read_info_file', return_value={}), \
                 mock.patch.object(driver, '_local_path_volume',
                                   return_value='/mnt/vmstore/h/v'), \
@@ -794,7 +798,7 @@ class VmstoreNfsDriverSnapshotTestCase(test.TestCase):
         self.assertEqual(2, driver.vmstore.session.request.call_count)
         warnings = self._warnings(log)
         self.assertEqual(1, len(warnings))
-        self.assertIn('Failed to list snapshots for volume volume-id-1',
+        self.assertIn('Failed to list snapshots for volume %s' % volume_id,
                       warnings[0])
         self.assertIn('CONNECTION_ERROR', warnings[0])
 
