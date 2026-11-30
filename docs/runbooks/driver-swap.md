@@ -2,7 +2,8 @@
 
 Scripts: `test/lab/driver-swap/swap.sh` (workstation), `host-driver.sh` and `host-option.sh`
 (copied to and run on each cinder-volume host). Used by the lab suites under `test/lab/` when a
-run needs a driver other than the one installed, or a different `vmstore_qcow2_volumes`.
+run needs a driver other than the one installed, or a different `vmstore_qcow2_volumes` (which
+matters only for drivers before 3.0.12: from 3.0.12-rc2 the driver ignores it).
 
 ## Before you start: restart impact
 
@@ -59,6 +60,15 @@ land on any of them.
 Only this option can be changed. The edit changes the option's line in that section (or adds
 it) and leaves the rest of the file byte for byte; the file is backed up first, and a failed
 restart restores it.
+
+From 3.0.12-rc2 the driver ignores the option: every new empty volume is a raw file whatever
+it says (VME-37). Changing it for a test matters only with a driver before 3.0.12, for example
+3.0.9 with the option on to make the qcow2 volumes of the flip test's phase create
+(`format-matrix-lab-test.md`). To switch a backend for good, remove the line on every
+cinder-volume host that serves the backend and restart cinder-volume; on PCD, remove it in the
+cluster blueprint (a hand edit is rewritten, see below). Leave it unset rather than `false`:
+oslo.config logs its own deprecation notice whenever the option is present, even when it is
+false, while the driver's own warning appears only when it is true.
 
 **On PCD, use the cluster blueprint.** Measured 2026-11-26 on PCD 2026.8 (Aug P2): PCD's
 host agent rewrote `cinder.conf` from the blueprint 9 to 12 seconds after a hand edit, before

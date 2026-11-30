@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Extend of attached volumes lab test (VME-10, VMTS-243, driver 3.0.11 and later):
+# Extend of attached volumes lab test (VME-10, VMTS-243, driver 3.0.12 and later):
 # E1 in-use extend of a raw volume, E2 in-use extend of a qcow2 volume, E3 extend of a qcow2
 # volume whose instance is shut off, E4 attach-time grow of a file smaller than its volume.
+# E2 and E3 use new empty volumes, which 3.0.12 creates raw whatever vmstore_qcow2_volumes
+# says (VME-37): with 3.0.12 they SKIP; 3.0.12-rc1 still made qcow2 ones with the option on.
 # Runbook: docs/runbooks/volume-extend-lab-test.md
 #
 # Usage: run.sh <lab.env>
@@ -125,6 +127,13 @@ running_version() { # driver_version the scheduler reports for pools of BACKEND 
     {k = $2; v = $3; gsub(/ /, "", k); gsub(/^ +| +$/, "", v)}
     k == "driver_version" {d = v} k == "name" {n = v}
     /^\+/ && n != "" {if (index(n, b)) print d; n = ""; d = ""}' | sort -u | paste -sd' ' -; }
+raw_only() { # driver versions -> 0 when each is 3.0.12 or later (new empty volumes always raw, VME-37)
+  local x a b c n=0
+  for x in $1; do IFS=. read -r a b c _ <<<"$x"
+    [[ "$a.$b.$c" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    { [ "$a" -gt 3 ] || { [ "$a" = 3 ] && { [ "$b" -gt 0 ] || [ "$c" -ge 12 ]; }; }; } || return 1
+    n=$((n + 1))
+  done; [ "$n" -gt 0 ]; }
 
 RESULTS=(); RC=0
 result() { RESULTS+=("$1 | $2 | $3"); echo "  RESULT $1: $2 ($3)"; [ "$2" = FAIL ] && RC=1; return 0; }
@@ -235,7 +244,7 @@ if [ -n "$CINDER_SSH" ]; then
 fi
 trap 'rc=$?; [ $rc = 0 ] && rc=$RC; cleanup; exit $rc' EXIT
 
-echo "### $(ts) create volumes on $VOLUME_TYPE (image volumes are raw files; empty ones follow vmstore_qcow2_volumes)"
+echo "### $(ts) create volumes on $VOLUME_TYPE (image volumes are raw files; empty ones are raw with 3.0.12, which ignores vmstore_qcow2_volumes)"
 BOOT=$(new_vol "$PREFIX-boot" "--image $IMAGE_ID --size 1 --type $VOLUME_TYPE --bootable")
 E1V=$(new_vol "$PREFIX-e1-raw" "--image $IMAGE_ID --size 1 --type $VOLUME_TYPE")
 E2V=$(new_vol "$PREFIX-e2-empty" "--size 1 --type $VOLUME_TYPE")
@@ -246,14 +255,21 @@ for v in "$BOOT" "$E1V" "$E2V" "$E3V" "$E4V"; do
   s=$(wait_vol "$v"); echo "  $v: $s, file $(finfo "$v")"; [ "$s" = available ] || { echo "  volume $v not available"; exit 2; }
 done
 host=$(vhost "$E1V"); BACKEND=${host#*@}; BACKEND=${BACKEND%%#*}
-v=$(running_version); echo "  backend $BACKEND, driver_version reported by cinder-volume: ${v:-unknown (cinder get-pools not available)}"
+DRV=$(running_version); echo "  backend $BACKEND, driver_version reported by cinder-volume: ${DRV:-unknown (cinder get-pools not available)}"
 E2F=$(finfo "$E2V" | cut -d' ' -f1); E3F=$(finfo "$E3V" | cut -d' ' -f1)
-case "$QCOW2_OPT" in True | true | TRUE | 1 | yes) WANT=qcow2 ;; "?") WANT=unknown ;; *) WANT=raw ;; esac
+# Format a new empty volume must have: raw with 3.0.12 and later whatever vmstore_qcow2_volumes
+# says (VME-37); with an older driver, qcow2 while the option is on.
+if raw_only "$DRV"; then WANT=raw
+else case "$QCOW2_OPT" in True | true | TRUE | 1 | yes) WANT=qcow2; [ -n "$DRV" ] || WANT=unknown ;; "?") WANT=unknown ;; *) WANT=raw ;; esac; fi
 if [ -n "$CINDER_SSH" ] && [ "$WANT" != unknown ] && [ "$E2F" != "$WANT" ]; then
-  echo "  WARNING: [$BACKEND] vmstore_qcow2_volumes = $QCOW2_OPT on $CINDER_SSH, but a new empty volume is a $E2F file (other hosts serving $BACKEND set differently?)"
+  if raw_only "$DRV"; then
+    echo "  WARNING: driver $DRV creates new volumes raw whatever vmstore_qcow2_volumes says, but a new empty volume is a $E2F file (a host serving $BACKEND runs an older build? 3.0.12-rc1 still honoured the option)"
+  else
+    echo "  WARNING: [$BACKEND] vmstore_qcow2_volumes = $QCOW2_OPT on $CINDER_SSH, but a new empty volume is a $E2F file (other hosts serving $BACKEND set differently?)"
+  fi
 fi
 # Why E2 and E3 cannot run on this backend (they need a qcow2 volume), for their SKIP line.
-qcow2_skip() { echo "needs a qcow2 volume, and new empty volumes on $BACKEND are $1 files (vmstore_qcow2_volumes = $QCOW2_OPT); run again with the option on to cover it"; }
+qcow2_skip() { echo "needs a qcow2 volume, and new empty volumes on $BACKEND are $1 files: 3.0.12 creates them raw whatever vmstore_qcow2_volumes says (here $QCOW2_OPT), so this suite cannot make one (expected with 3.0.12)"; }
 
 if [ -n "$CINDER_SSH" ]; then
   echo "### $(ts) write pattern 0x5a ($PAT at offset 0) into $PREFIX-e1-raw and $PREFIX-e2-empty (test volumes, before attach)"

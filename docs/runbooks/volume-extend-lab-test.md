@@ -6,8 +6,9 @@ PR #16.
 
 ## What it tests
 
-Since 3.0.11 the driver reports `online_extend_support: True`, so Cinder accepts an
-extend of an `in-use` volume. What happens to the file depends on its format:
+Since 3.0.12 the driver reports `online_extend_support: True`, so Cinder accepts an
+extend of an `in-use` volume (released 3.0.11 still reports False). What happens to the
+file depends on its format:
 
 - **raw:** the driver grows the file (`truncate`) and checks its size. Cinder then sends
   Nova a `volume-extended` event, and Nova's `virDomainBlockResize` makes the guest see
@@ -33,21 +34,25 @@ reports for that disk (`virsh domblkinfo`), which is what the guest sees after a
 resize. For a test with I/O running in the guest, see "Manual add-on: guest I/O".
 
 E1 and E4 use volumes created from the image, which are always raw files. E2 and E3 use
-empty volumes, which are qcow2 only with `vmstore_qcow2_volumes = True`; with False they
-are raw and E2 and E3 report SKIP. Run the suite once with each setting. The precheck reads
-both options from the backend's own section (then `[backend_defaults]`), in the order
-cinder-volume reads the config directory.
+new empty volumes. From 3.0.12-rc2 the driver creates every new empty volume as a raw file
+whatever `vmstore_qcow2_volumes` says (VME-37), so with 3.0.12 E2 and E3 report SKIP: this
+suite can no longer make a qcow2 volume. A qcow2 volume file now comes only from a driver
+before 3.0.12 with the option on, and those drivers have no online extend. 3.0.12-rc1 still
+made qcow2 empty volumes with the option on. The extend code for attached qcow2 volumes is
+unchanged in rc2. The precheck reads both options from the backend's own section (then
+`[backend_defaults]`), in the order cinder-volume reads the config directory.
 
 ## Expected results
 
 | Driver | E1 | E2 | E3 | E4 |
 | --- | --- | --- | --- | --- |
-| 3.0.10 and earlier | FAIL: the scheduler refuses in-use extends (`online_extend_support` False) | FAIL, same | FAIL, same | FAIL: no attach-time grow |
-| 3.0.11 (#16) | PASS | PASS | PASS | PASS |
-| 3.0.12 | PASS | PASS | PASS | PASS |
+| 3.0.11 and earlier | FAIL: the scheduler refuses in-use extends (`online_extend_support` False) | FAIL, same | FAIL, same | FAIL: no attach-time grow |
+| 3.0.12 development build (#16) | PASS | PASS | PASS | PASS |
+| 3.0.12-rc1, `vmstore_qcow2_volumes = True` | PASS | PASS | PASS | PASS |
+| 3.0.12-rc2 and later, any option value | PASS | SKIP: no qcow2 volume | SKIP: no qcow2 volume | PASS |
 
-The 3.0.11 rows come from #16's lab run on PCD staging (2026-11-09), which covered E1 to
-E3 by hand with guest I/O; this script has not been run yet.
+The #16 row comes from that PR's lab run on PCD staging (2026-11-09), which covered E1 to E3 by
+hand with guest I/O. The rc1 row is expected from the code, not measured.
 
 With `vmstore_online_extend_nova_check = False`, E3 reports SKIP: the driver then never
 resizes an attached qcow2 file, and the guest sees the new size only after the volume is
@@ -102,9 +107,10 @@ setup problem (nothing tested).
 - `### precheck`: CLI access and API 3.42, services, image, network, leftover
   `<PREFIX>-*` objects, tools on the hosts, the two driver options, log access.
 - `### create volumes`: each volume's status and file (`<format> <file bytes> <virtual
-  bytes>`), the backend and the running driver version. Expected: `-boot`, `-e1-raw`,
-  `-e4-raw` are `raw 1073741824`; `-e2-empty` and `-e3-empty` are `qcow2` (a small file,
-  virtual size 1073741824) with `vmstore_qcow2_volumes = True`.
+  bytes>`), the backend and the running driver version. Expected: every volume is
+  `raw 1073741824` with 3.0.12-rc2 and later, whatever `vmstore_qcow2_volumes` says.
+  With 3.0.12-rc1 and the option True, `-e2-empty` and `-e3-empty` are `qcow2` (a small
+  file, virtual size 1073741824).
 - `### boot a VM`: the VM must be `ACTIVE` on `SRC_COMPUTE_ID`.
 - `### E1` to `### E4` (E3 runs last, because it stops and starts the VM): Cinder status
   and size after the extend, file and guest size, pattern and `qemu-img check` results,
@@ -166,14 +172,15 @@ and remove `/root/vme10-lab` on the cinder-volume host. Replace `vme10` with you
 | Symptom | Cause and fix |
 | --- | --- |
 | `volume type ... not found, or the CLI or Cinder does not accept API 3.42` | Old python-openstackclient on the CLI host, or the type name is wrong. In-use extend needs API 3.42. |
-| E1 or E2 `Cinder in-use, size 1 GB` | The scheduler refused the extend: driver older than 3.0.11 (`online_extend_support` False), or not enough space on the share. See `openstack volume message list`. |
+| E1 or E2 `Cinder in-use, size 1 GB` | The scheduler refused the extend: driver older than 3.0.12 (`online_extend_support` False), or not enough space on the share. See `openstack volume message list`. |
 | E1 or E2 guest size stays 1 GiB | Nova did not apply the `volume-extended` event. Check nova-compute's log on the compute host for the instance (`extend_volume`). |
 | E2 virtual size stays 1 GiB | Same as above: for qcow2 only Nova resizes a running image. |
 | E3 `not resized offline` | `vmstore_online_extend_nova_check` is False, the `[nova]` credentials in the Cinder config do not work, or Nova still reported a task or power state other than shut down. The cinder-volume log names the reason. |
 | E4 `no grow warning in the cinder-volume log` | The attach ran on a host missing from `LOG_SSH`, or the log is not in UTC. The file size result above it still shows whether the grow happened. |
 | VM not `ACTIVE` or on another host | Capacity on `SRC_COMPUTE_ID` (placement memory), or the image cannot boot from a volume of this type. |
-| E2 and E3 SKIP | Empty volumes are raw (`vmstore_qcow2_volumes = False`). Expected in the raw-only run. The SKIP line shows the value read from the backend's own section. |
-| precheck `WARNING: ... but a new empty volume is a <format> file` | The option on `CINDER_SSH` does not match the file the backend created: another host serving the backend has a different value (check every host with `swap.sh status`), or the option is set in a file read later (`cinder_override.conf`). |
+| E2 and E3 SKIP | Empty volumes are raw. Expected with 3.0.12-rc2 and later, which ignore `vmstore_qcow2_volumes` (VME-37), and with the option off. The SKIP line shows the value read from the backend's own section. |
+| `WARNING: driver <version> creates new volumes raw ..., but a new empty volume is a qcow2 file` | A host serving the backend runs a build that still honours the option (3.0.12-rc1 also reports 3.0.12, or an older driver): check every host with `swap.sh status`. |
+| `WARNING: ... vmstore_qcow2_volumes = <value> on <host>, but a new empty volume is a <format> file` | Driver before 3.0.12: the option on `CINDER_SSH` does not match the file the backend created. Another host serving the backend has a different value (check every host with `swap.sh status`), or the option is set in a file read later (`cinder_override.conf`). |
 
 ## Run history
 

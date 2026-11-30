@@ -80,16 +80,20 @@ VMSTORE_NFS_OPTS = [
                 default=False,
                 deprecated_for_removal=True,
                 deprecated_since='3.0.12',
-                deprecated_reason='New volumes should be raw. VMstore takes '
+                deprecated_reason='Ignored from 3.0.12 (rc2 and later): new '
+                                  'volumes are always raw. VMstore takes '
                                   'snapshots and clones on the array, so '
                                   'qcow2 adds nothing, and the recorded '
                                   'format of a qcow2 volume can drift from '
                                   'its file. Existing qcow2 volumes keep '
-                                  'working with the option off.',
-                help='Create new volumes as qcow2 files instead of raw. '
-                     'Deprecated: leave it False. Switching an existing '
-                     'backend from True to False only affects new volumes; '
-                     'existing qcow2 volumes keep working.'),
+                                  'their format.',
+                help='Ignored from 3.0.12 (rc2 and later): every new empty '
+                     'volume is a raw file recorded raw, and True only logs '
+                     'a warning once per backend. Before 3.0.12 it created '
+                     'new volumes as qcow2 files. Remove the line and leave '
+                     'the option unset: oslo.config logs a deprecation '
+                     'notice whenever it is present, even when it is False. '
+                     'Existing qcow2 volumes keep their format.'),
     cfg.StrOpt('vmstore_mount_point_base',
                default='$state_path/mnt',
                help='Base directory that contains NFS share mount points.'),

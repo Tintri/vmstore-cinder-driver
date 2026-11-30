@@ -2,6 +2,8 @@
 # Revert to snapshot lab test (VME-29): V1 revert of a raw volume file, V2 revert of a qcow2
 # volume file, V3 revert of a raw file whose format record says qcow2 (a volume made from an
 # image on a backend with vmstore_qcow2_volumes on, seen with driver 3.0.9).
+# V2 needs a new empty volume that is a qcow2 file: 3.0.12 creates every new empty volume raw
+# whatever vmstore_qcow2_volumes says (VME-37), so V2 SKIPs with it.
 # Runbook: docs/runbooks/revert-lab-test.md
 #
 # Usage: run.sh <lab.env>
@@ -179,7 +181,7 @@ precheck() {
   o=$(ours); [ "$o" = 0 ] || { echo "  $o volumes or snapshots named $PREFIX-* already exist: clean them up or change PREFIX"; bad=1; }
   [ -n "$(on "$CINDER_SSH" "command -v qemu-io && command -v qemu-img && test -x $CINDER_VENV/bin/python && test -f $CINDER_VENV/cinder.env && echo ok" | grep -x ok)" ] ||
     { echo "  $CINDER_SSH lacks qemu-io, qemu-img, $CINDER_VENV/bin/python or $CINDER_VENV/cinder.env"; bad=1; }
-  # Only this option is read from the config, and only for [BACKEND]: it decides V2.
+  # Only this option is read from the config, and only for [BACKEND]: the V2 SKIP line shows it.
   o=$(backend_opt "$CINDER_SSH" vmstore_qcow2_volumes); QCOW2_OPT=${o%% *}
   echo "  [$BACKEND] vmstore_qcow2_volumes = ${o:-not set (driver default False)}"
   QCOW2_OPT=${QCOW2_OPT:-False}
@@ -238,7 +240,7 @@ elif [ "$(col 4 "$p")" = RevertToSnapshotMixin ]; then echo "  revert path: Cind
 elif [ -n "$p" ]; then echo "  revert path: Cinder's generic copy for every file (no driver revert)"
 else echo "  revert path: unknown (the driver could not be imported on $CINDER_SSH)"; fi
 
-echo "### $(ts) create volumes on $VOLUME_TYPE: one empty (follows vmstore_qcow2_volumes), one from the image"
+echo "### $(ts) create volumes on $VOLUME_TYPE: one empty (raw with 3.0.12, which ignores vmstore_qcow2_volumes), one from the image"
 EMPTY=$(new_vol "$PREFIX-empty" "--size 1 --type $VOLUME_TYPE")
 IMG=; [ -n "$IMAGE_ID" ] && IMG=$(new_vol "$PREFIX-image" "--image $IMAGE_ID --size 1 --type $VOLUME_TYPE")
 [[ "$EMPTY" =~ $UUID_RE ]] || setup_failed "$PREFIX-empty not created"
@@ -332,7 +334,7 @@ if [ -z "$V1V" ]; then result V1 SKIP "no raw volume file with a raw or no forma
 elif revert_check V1 "$V1V"; then judge_raw V1 "$V1V"; fi
 
 echo "### V2 $(ts) revert of a qcow2 volume file"
-if [ -z "$V2V" ]; then result V2 SKIP "needs a qcow2 volume file, and new empty volumes on $BACKEND are raw files (vmstore_qcow2_volumes = $QCOW2_OPT): $DESC; run again with the option on to cover it"
+if [ -z "$V2V" ]; then result V2 SKIP "needs a qcow2 volume file, and new empty volumes on $BACKEND are raw files: $DESC. 3.0.12 creates them raw whatever vmstore_qcow2_volumes says (here $QCOW2_OPT), so this suite cannot make one (expected with 3.0.12)"
 elif revert_check V2 "$V2V"; then judge_qcow2 "$V2V"; fi
 
 echo "### V3 $(ts) revert of a raw file recorded qcow2 (volume made from an image)"
