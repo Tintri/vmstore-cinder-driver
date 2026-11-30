@@ -22,8 +22,10 @@ import shutil
 import time
 from typing import List
 
+from castellan import key_manager
 from os_brick.remotefs import remotefs
 from oslo_concurrency import processutils
+from oslo_config import cfg
 from oslo_log import log as logging
 from oslo_utils import timeutils
 from oslo_utils import units
@@ -45,6 +47,7 @@ from cinder.volume.drivers.vmstore import utils
 from cinder.volume import volume_utils
 
 LOG = logging.getLogger(__name__)
+CONF = cfg.CONF
 
 # nova.compute.power_state.SHUTDOWN
 _NOVA_POWER_STATE_SHUTDOWN = 4
@@ -1478,9 +1481,17 @@ class VmstoreNfsDriver(nfs.NfsDriver):
                              image_service,
                              image_id: str,
                              disable_sparse: bool = False) -> None:
-        """Fetch the image from image_service and write it to the volume."""
+        """Fetch the image from image_service and write it to the volume.
+
+        An encrypted volume gets here only from an encrypted image; see
+        _copy_luks_image_to_volume.
+        """
         LOG.info('VmstoreNfsDriver copy_image_to_volume, volume: %s, image_id: %s',
                  volume.id, image_id)
+        if volume.encryption_key_id is not None:
+            self._copy_luks_image_to_volume(
+                context, volume, image_service, image_id, disable_sparse)
+            return
         super().copy_image_to_volume(
             context, volume, image_service, image_id, disable_sparse)
         # fetch_to_raw replaced the file _do_create_volume made with a raw
@@ -1528,8 +1539,215 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         """Copy the volume to the specified image."""
         LOG.info('VmstoreNfsDriver copy_volume_to_image, volume: %s, image_id: %s',
                  volume.id, image_meta.get('id'))
+        self._check_encrypted_upload(volume)
         super().copy_volume_to_image(
             context, volume, image_service, image_meta)
+
+    def copy_image_to_encrypted_volume(self,
+                                       context: context.RequestContext,
+                                       volume: objects.Volume,
+                                       image_service,
+                                       image_id: str,
+                                       disable_sparse: bool = False) -> None:
+        """Write an unencrypted image into an encrypted volume (VME-49).
+
+        Replaces Cinder's generic copy, which attaches the volume through
+        os-brick's LUKS encryptor. For an NFS volume that encryptor opens
+        the volume file with dm-crypt, then replaces the file with a symlink
+        to the dm-crypt device (ln --symbolic --force): the image goes to an
+        inode no longer linked on the share and is lost when the device
+        closes, while the volume shows available.
+
+        No device is attached here. The image is fetched to a raw file in
+        image_conversion_dir with Cinder's own checks (fetch_to_raw: format
+        inspection, no backing file, virtual size within the volume size).
+        qemu-img then writes it into the volume file as a raw LUKS image, in
+        place of the qcow2 placeholder create_volume made, encrypted with
+        the passphrase Nova derives from the volume's key and with the
+        volume type's cipher, as Cinder's NFS create does. The file is grown
+        to exactly the volume size, as Nova expects of a natively decrypted
+        LUKS volume: the guest sees the volume size less the LUKS header
+        (about 2 MiB). On attach, Nova's isLuks check passes and Nova opens
+        the file as it is, as raw (see _volume_file_format).
+
+        :param context: request context
+        :param volume: the encrypted volume
+        :param image_service: image service
+        :param image_id: the image to write
+        :param disable_sparse: write every block of the image
+        :raises VolumeDriverException: the volume type is not LUKS, qemu-img
+            on this host cannot write LUKS images, or the key manager cannot
+            give the key
+        :raises ImageUnacceptable: the image fails Cinder's checks, or does
+            not fit in the volume with the LUKS header
+        """
+        LOG.info('VmstoreNfsDriver copy_image_to_encrypted_volume, volume: '
+                 '%s, image_id: %s', volume.id, image_id)
+        encryption = volume_utils.check_encryption_provider(volume, context)
+        cipher_spec = image_utils.decode_cipher(encryption['cipher'],
+                                                encryption['key_size'])
+        self._check_qemu_img_luks(volume)
+        passphrase = self._volume_passphrase(context, volume)
+        path = self.local_path(volume)
+        with image_utils.temporary_file(
+                prefix='vmstore-image-%s-' % volume.id,
+                suffix='.raw') as image_path:
+            image_utils.fetch_to_raw(context, image_service, image_id,
+                                     image_path,
+                                     self.configuration.volume_dd_blocksize,
+                                     size=volume.size,
+                                     run_as_root=self._execute_as_root,
+                                     disable_sparse=disable_sparse)
+            # mkstemp makes the file readable by its owner only; it is
+            # removed as soon as qemu-img returns, whatever the outcome.
+            with image_utils.temporary_file(
+                    prefix='vmstore-luks-%s-' % volume.id) as key_path:
+                with open(key_path, 'w') as key_file:
+                    key_file.write(passphrase)
+                image_utils.convert_image(image_path, path, 'luks',
+                                          src_format='raw',
+                                          run_as_root=self._execute_as_root,
+                                          cipher_spec=cipher_spec,
+                                          passphrase_file=key_path,
+                                          disable_sparse=disable_sparse)
+        self._finish_luks_volume_file(volume, path, image_id)
+
+    def _copy_luks_image_to_volume(self, context, volume, image_service,
+                                   image_id: str,
+                                   disable_sparse: bool) -> None:
+        """Write the image of an encrypted volume into an encrypted volume.
+
+        Cinder sends an encrypted volume to copy_image_to_volume, not to
+        copy_image_to_encrypted_volume, only when the image is the upload of
+        an encrypted volume (image property cinder_encryption_key_id): a raw
+        LUKS image whose key Cinder has cloned for this volume. So the image
+        is copied as it is. Cinder's NFS copy then resizes the file with
+        qemu-img without a format, which opens it as LUKS without the key
+        and fails; here it is grown as raw instead.
+
+        :param context: request context
+        :param volume: the encrypted volume
+        :param image_service: image service
+        :param image_id: the image to write
+        :param disable_sparse: write every block of the image
+        :raises ImageUnacceptable: the image fails Cinder's checks, or is
+            larger than the volume
+        """
+        path = self.local_path(volume)
+        image_utils.fetch_to_raw(context, image_service, image_id, path,
+                                 self.configuration.volume_dd_blocksize,
+                                 size=volume.size,
+                                 run_as_root=self._execute_as_root,
+                                 disable_sparse=disable_sparse)
+        self._finish_luks_volume_file(volume, path, image_id)
+
+    def _finish_luks_volume_file(self, volume, path: str,
+                                 image_id: str) -> None:
+        """Grow a raw LUKS volume file to the volume size and record raw.
+
+        A LUKS1 header does not store the payload size: the payload runs to
+        the end of the file, so growing the file grows the disk the guest
+        sees. The file is never cut, which would cut the image: a file
+        longer than the volume (an image that fits the volume size but not
+        with the LUKS header) is refused.
+
+        :param volume: the encrypted volume
+        :param path: local path of the volume file
+        :param image_id: the image written into the file
+        :raises ImageUnacceptable: the file is longer than the volume size
+        """
+        length = self._raw_file_size(path)
+        if length > volume.size * units.Gi:
+            raise exception.ImageUnacceptable(
+                image_id=image_id,
+                reason=_('with its LUKS header the image needs %(len)s '
+                         'bytes, more than the %(size)sG of encrypted volume '
+                         '%(vol)s; use a larger volume')
+                % {'len': length, 'size': volume.size, 'vol': volume.id})
+        self._grow_volume_file(volume, path, 'raw', volume.size, None)
+        self._set_rw_permissions(path)
+        # The encryption key id is left as it is: the file is encrypted with
+        # that key.
+        self._set_volume_format(volume, 'raw')
+
+    def _check_qemu_img_luks(self, volume) -> None:
+        """Refuse before any download if qemu-img cannot write LUKS images.
+
+        qemu-img has the luks format with these options from QEMU 2.6. The
+        generic copy is no fallback: on NFS it loses the image.
+
+        :param volume: the volume to write
+        :raises VolumeDriverException: qemu-img lacks the luks format or one
+            of the options
+        """
+        options = ('key-secret', 'cipher-alg', 'cipher-mode', 'ivgen-alg')
+        try:
+            out, _err = self._execute('qemu-img', 'create', '-f', 'luks',
+                                      '-o', 'help')
+        except (processutils.ProcessExecutionError, OSError):
+            LOG.warning('qemu-img create -f luks -o help failed.',
+                        exc_info=True)
+            out = ''
+        missing = [option for option in options
+                   if '%s=' % option not in (out or '')]
+        if missing:
+            raise exception.VolumeDriverException(message=_(
+                'Cannot write the image into encrypted volume %(vol)s: '
+                'qemu-img on this cinder-volume host cannot create LUKS '
+                'images with %(opts)s (QEMU 2.6 or later is needed).')
+                % {'vol': volume.id, 'opts': ', '.join(missing)})
+
+    @staticmethod
+    def _volume_passphrase(context, volume) -> str:
+        """Return the LUKS passphrase of an encrypted volume.
+
+        Derived as Nova and Cinder's NFS create derive it: the hex string of
+        the volume's symmetric key from the key manager (the same string as
+        binascii.hexlify(key).decode()).
+
+        :param context: request context
+        :param volume: the encrypted volume
+        :raises VolumeDriverException: the key manager cannot give the key
+        """
+        try:
+            key = key_manager.API(CONF).get(context, volume.encryption_key_id)
+            return key.get_encoded().hex()
+        except Exception as error:
+            LOG.error('Cannot read the encryption key of volume %(vol)s from '
+                      'the key manager: %(err)s',
+                      {'vol': volume.id, 'err': error})
+            raise exception.VolumeDriverException(message=_(
+                'Cannot read the encryption key of volume %(vol)s from the '
+                'key manager (%(err)s).') % {'vol': volume.id, 'err': error})
+
+    def _check_encrypted_upload(self, volume) -> None:
+        """Refuse to upload an encrypted volume that has never been attached.
+
+        Cinder's NFS upload reads the volume file: it attaches no device and
+        no encryptor, so it never replaces the file with a symlink. A raw
+        LUKS file (written by copy_image_to_encrypted_volume, or formatted
+        by Nova on the first attach) is uploaded as it is, encrypted, which
+        is what Cinder records the image as (cinder_encryption_key_id). An
+        encrypted volume never attached still has the qcow2 placeholder
+        Cinder creates, which holds no data and which qemu-img cannot
+        convert without the key: refused here with the reason, instead of a
+        qemu-img error.
+
+        :param volume: the volume to upload
+        :raises InvalidVolume: the encrypted volume's file is not raw
+        """
+        if volume.encryption_key_id is None:
+            return
+        path = os.path.join(self._local_volume_dir(volume),
+                            self.get_active_image_from_info(volume))
+        info = self._qemu_img_info(path, volume.name)
+        if info.file_format != 'raw':
+            raise exception.InvalidVolume(reason=_(
+                'encrypted volume %(vol)s has never been attached: its file '
+                'is still the %(fmt)s file Cinder creates for a new '
+                'encrypted volume, which holds no data. Attach it to an '
+                'instance once, then upload it.')
+                % {'vol': volume.id, 'fmt': info.file_format})
 
     def create_volume_from_snapshot(self, volume, snapshot):
         """Create new volume from other's snapshot on appliance.
