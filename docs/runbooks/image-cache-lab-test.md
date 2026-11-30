@@ -57,8 +57,12 @@ case C2 and C6 are SKIP; set `IMAGE_STORE` to a store that is not Cinder to test
 | 3.0.12 (to be measured) | off (baseline) | PASS | SKIP | PASS | PASS | PASS | SKIP | PASS |
 | 3.0.12 (to be measured) | on | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
 
-Run it with `vmstore_qcow2_volumes` both off and on: the cache sends more volumes through
-the clone path, and qcow2 records on clones were part of VME-29.
+`vmstore_qcow2_volumes` makes no difference to this suite from 3.0.12-rc2: the driver ignores
+it and creates every new volume raw (VME-37), and volumes from an image were raw files
+recorded raw already. One run per cache setting is enough. If the backend still has the
+option on, the results must be the same as with it off. The cache sends more volumes
+through the clone path, and qcow2 records on clones were part of VME-29: a record that
+contradicts the file is a FAIL either way.
 
 ## Switching the cache on (and back off)
 

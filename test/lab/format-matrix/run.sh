@@ -7,13 +7,20 @@
 # Usage: run.sh [--two-host | --flip-phase create|after|check|cleanup] <lab.env>
 #   (default)             one host: Platform9 steps 1 to 19
 #   --two-host            migrate a volume to the other cinder-volume host, then move the VM
-#   --flip-phase create   create a VM and volumes while vmstore_qcow2_volumes is on, keep them
-#   --flip-phase after    after the backend was switched off and restarted: the flip rows, then
-#                         delete everything
+#   --flip-phase create   create a VM and volumes while vmstore_qcow2_volumes is on, keep them;
+#                         needs a driver before 3.0.12 (for example 3.0.9): 3.0.12 creates
+#                         raw volumes whatever the option says (VME-37)
+#   --flip-phase after    after the switch (the option off, or 3.0.12 or later deployed, which
+#                         ignores it) and a restart: the flip rows, then delete everything
 #   --flip-phase check    after the switch: operations on the kept volumes while their records
 #                         are still what phase create left (out of sync with the files); keeps
 #                         everything, so it can run again after a driver swap or an upgrade
 #   --flip-phase cleanup  delete what phase create and the checks kept
+#
+# Rows 1, C1, F9 and K15 (a new empty volume) also check the file format the driver must
+# give it: raw with 3.0.12 and later whatever vmstore_qcow2_volumes says (VME-37), qcow2 with
+# an older driver and the option on, raw with the option off. 3.0.12-rc1 also reports 3.0.12
+# but still honoured the option: its qcow2 empty volumes show "unexpected format".
 #
 # Creates only objects named <PREFIX>-* (the volume Nova creates for a boot from image is
 # renamed to <PREFIX>-nova-vol) and deletes them on exit, including on failure or Ctrl-C.
@@ -38,7 +45,7 @@ LOG_SSH=${LOG_SSH:-$CINDER_SSH}                                 # every host ser
 CINDER_LOG=${CINDER_LOG:-/var/log/pf9/cindervolume-base.log}   # cinder-volume log (PCD path)
 PCD_RELEASE=${PCD_RELEASE:-}   # free-text label for the report, for example "Aug P2"
 LIVE=${LIVE:-0}                # --two-host: 1 = live migrate to DST instead of a cold migration
-FORCE=${FORCE:-0}              # flip phases: 1 = run even if the option is not what the phase expects
+FORCE=${FORCE:-0}              # flip phases: 1 = run even if the option or driver is not what the phase expects
 FLIP_SPARES=${FLIP_SPARES:-3}  # flip create: detached volumes of each kind kept, one per check
 LABEL=${LABEL:-}               # flip check: free-text label for the report, for example "3.0.12, before the DB script"
 VOL_API=3.42                   # Block Storage API version for in-use extend
@@ -198,9 +205,10 @@ libvirt_of() { # VM, file name id -> driver type libvirt opens it with, "-" if n
   echo "${t:--}"; }
 
 # One matrix row. row <#> <operation> <op result> <volume> [<vm>] [<GB the disk must have>] [<note>]
+#   [<format the file must have>]: given for a new empty volume (empty_fmt), empty when unknown
 ROWS=(); RC=0; NPASS=0; NFAIL=0; NNA=0
 row() {
-  local num=$1 op=$2 opres=$3 vol=$4 vm=${5:-} want=${6:-} note=${7:-}
+  local num=$1 op=$2 opres=$3 vol=$4 vm=${5:-} want=${6:-} note=${7:-} wantfmt=${8:-}
   local l rec nid info fmt virt base lv=- res why='' verdict=PASS
   l=$(volrec "$vol"); rec=$(field record "$l"); nid=$(field name_id "$l")
   case "$rec" in "" | None) rec=none ;; esac
@@ -210,6 +218,7 @@ row() {
     failed:*) res=failed; why=${opres#failed:} ;;
     refused:*) res=n/a; why=${opres#refused:} ;;
     *) if [ "$fmt" = missing ]; then res=failed; why="volume file not found"
+       elif [ -n "$wantfmt" ] && [ "$base" != "$wantfmt" ]; then res="unexpected format"; why="a new empty volume must be a $wantfmt file here ($(empty_why))"
        elif [ "$rec" != none ] && [ "$rec" != "$base" ]; then res="record drift"
        elif [ "$lv" != - ] && [ "$lv" != unchecked ] && [ "$lv" != "$base" ]; then res="libvirt mismatch"
        elif [ -n "$want" ] && [ "$virt" != $((want * GIB)) ]; then res="silent failure"; why="Cinder $want GB, disk $virt bytes"
@@ -273,6 +282,31 @@ EOF
 }
 driver_started() { # ssh host -> version from the last "Starting volume driver VmstoreNfsDriver (x)" log line
   on "$1" "grep -a 'Starting volume driver VmstoreNfsDriver' $CINDER_LOG 2>/dev/null | tail -1" | sed -nE 's/^([0-9-]+ [0-9:]+).*VmstoreNfsDriver \(([^)]*)\).*/\2 (started \1)/p' | tail -1; }
+# 3.0.12 and later create every new empty volume as a raw file whatever vmstore_qcow2_volumes
+# says (VME-37); older drivers create qcow2 files while it is on.
+drv_class() { # driver versions (space or ; separated) -> raw-only (all 3.0.12 or later), older (all before) or unknown
+  local x a b c new=0 old=0
+  for x in $(tr ';' ' ' <<<"$1"); do
+    IFS=. read -r a b c _ <<<"$x"
+    [[ "$a.$b.$c" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo unknown; return 0; }
+    if [ "$a" -gt 3 ] || { [ "$a" = 3 ] && { [ "$b" -gt 0 ] || [ "$c" -ge 12 ]; }; }; then new=$((new + 1)); else old=$((old + 1)); fi
+  done
+  if [ "$new" -gt 0 ] && [ "$old" = 0 ]; then echo raw-only
+  elif [ "$old" -gt 0 ] && [ "$new" = 0 ]; then echo older
+  else echo unknown; fi; }
+opt_state() { # -> on, off or mixed for the hosts serving BACKEND (after precheck)
+  if [ -n "$QON" ] && [ -z "$QOFF" ]; then echo on; elif [ -n "$QOFF" ] && [ -z "$QON" ]; then echo off; else echo mixed; fi; }
+empty_fmt() { # -> format a new empty volume must have with this driver and option, nothing when unknown
+  case "$(drv_class "$DRV"):$(opt_state)" in
+    raw-only:*) echo raw ;;
+    older:on) echo qcow2 ;;
+    *:off) echo raw ;;
+  esac; return 0; }
+empty_why() { # -> why empty_fmt says what it says, for the row note
+  case "$(drv_class "$DRV"):$(opt_state)" in
+    raw-only:*) echo "driver ${DRV:-?} ignores vmstore_qcow2_volumes" ;;
+    *) echo "driver ${DRV:-unknown}, vmstore_qcow2_volumes $(opt_state)" ;;
+  esac; }
 
 OPTS=; DRV=; BACKEND=; QON=; QOFF=
 precheck() {
@@ -326,6 +360,7 @@ precheck() {
   v=$(running_version); echo "  driver_version reported by cinder-volume pools: ${v:-unknown (cinder get-pools not available)}"
   [ -n "$v" ] && DRV=$v
   [ -n "$QON" ] && [ -n "$QOFF" ] && echo "  WARNING: hosts serving $BACKEND disagree on vmstore_qcow2_volumes"
+  o=$(empty_fmt); echo "  new empty volumes must be: ${o:-not checked (driver version or option unknown)}${o:+ ($(empty_why))}"
   [ $bad = 0 ] || exit 2
   echo "  ok"
 }
@@ -372,12 +407,13 @@ write_matrix() { # title -> $OUT/matrix.md (and the run log)
     echo "- Date: $(date -u '+%Y-%m-%d %H:%M') UTC${PCD_RELEASE:+, release: $PCD_RELEASE}"
     echo "- Tintri driver: ${DRV:-unknown}"
     echo "- vmstore_qcow2_volumes on the hosts serving the backend: ${OPTS:-unknown}"
+    echo "- New empty volumes must be: $(empty_fmt | grep . || echo 'not checked (driver version or option unknown)')"
     echo "- Nova file format probe (PCD-4550) on the compute hosts: ${PROBE:-unknown}"
     [ -n "$CREATE_DRV" ] && echo "- Kept volumes created with: driver $CREATE_DRV, vmstore_qcow2_volumes $CREATE_OPTS"
     [ -n "$LABEL" ] && echo "- Label: $LABEL"
     echo "- Result: $NPASS match, $NFAIL failed or drifted, $NNA n/a"
     echo
-    echo "Cells: real format of the active file / format Cinder records (none = no record) / format libvirt opens (- = not attached). Result: match, record drift (record differs from the file), libvirt mismatch (libvirt type differs from the file), silent failure (Cinder size and disk size differ after an extend), failed (the operation failed), n/a (the API refused an operation the driver does not support)."
+    echo "Cells: real format of the active file / format Cinder records (none = no record) / format libvirt opens (- = not attached). Result: match, unexpected format (a new empty volume is not in the format this driver and option must give: raw from 3.0.12, VME-37), record drift (record differs from the file), libvirt mismatch (libvirt type differs from the file), silent failure (Cinder size and disk size differ after an extend), failed (the operation failed), n/a (the API refused an operation the driver does not support)."
     echo
     echo "| # | Operation | Real file | Recorded | libvirt | Result | Notes |"
     echo "| --- | --- | --- | --- | --- | --- | --- |"
@@ -427,7 +463,7 @@ fi
 single() {
   local E I SI V5 V6 VM1 SB VM2 N r r2
   echo "### $(ts) steps 1 to 7: volumes, detached"
-  E=$(new_vol "$PREFIX-empty" "--size 1 --type $VOLUME_TYPE"); row 1 "Create empty volume" "$(op_vol "$E" available)" "$E"
+  E=$(new_vol "$PREFIX-empty" "--size 1 --type $VOLUME_TYPE"); row 1 "Create empty volume" "$(op_vol "$E" available)" "$E" "" "" "" "$(empty_fmt)"
   I=$(new_vol "$PREFIX-image" "--image $IMAGE_ID --size 1 --type $VOLUME_TYPE"); row 2 "Create from image" "$(op_vol "$I" available)" "$I"
   row 3 "Extend, detached (1 to 2 GB)" "$(extend_detached "$I" 2)" "$I" "" 2
   SI=$(new_snap "$PREFIX-snap-offline" "$I"); row 4 "Snapshot, offline" "$(op_snap "$SI")" "$I"
@@ -503,16 +539,18 @@ two_host() {
 flip_create() {
   local B E VM D r i v p f c IMGS="" QS=""
   [ -n "$QON" ] && [ -z "$QOFF" ] || [ "$FORCE" = 1 ] || { echo "  phase create needs vmstore_qcow2_volumes on for $BACKEND (FORCE=1 overrides)"; exit 2; }
-  echo "### $(ts) flip phase create (option on)"
+  [ "$(drv_class "$DRV")" != raw-only ] || [ "$FORCE" = 1 ] || { echo "  phase create needs a driver before 3.0.12 (for example 3.0.9, test/lab/driver-swap/swap.sh deploy): driver $DRV creates new volumes raw whatever vmstore_qcow2_volumes says (VME-37), so it cannot build the qcow2 starting state (FORCE=1 overrides)"; exit 2; }
+  echo "### $(ts) flip phase create (option on, driver ${DRV:-unknown})"
   B=$(new_vol "$PREFIX-flip-boot" "--image $IMAGE_ID --size 1 --type $VOLUME_TYPE --bootable"); r=$(op_vol "$B" available)
   E=$(new_vol "$PREFIX-flip-empty" "--size 1 --type $VOLUME_TYPE")
-  row C1 "Create empty volume (option on)" "$(op_vol "$E" available)" "$E"
+  row C1 "Create empty volume (option on)" "$(op_vol "$E" available)" "$E" "" "" "" "$(empty_fmt)"
   [ "$r" = ok ] || { not_run C2 "Boot VM from an image volume" "boot volume $r"; return; }
   VM=$(boot_vol "$PREFIX-flip-vm" "$B" "$SRC_COMPUTE_ID"); r=$(op_vm "${VM:-none}" ACTIVE)
   row C2 "Boot VM from an image volume" "$r" "$B" "$VM"; [ "$r" = ok ] || return
   r=$(attach "$VM" "$E"); row C3 "Attach the empty volume" "$r" "$E" "$VM"
   # Keep the objects whenever the operations worked: a format verdict (C2 drifts on drivers
-  # before 3.0.12, which record qcow2 for image volumes) is a finding, not a reason to stop.
+  # before 3.0.11, 3.0.9.1 excepted, which record qcow2 for image volumes while the option is
+  # on) is a finding, not a reason to stop.
   [ "$r" = ok ] || return
   # For phase check: a data volume from an image on the VM, and spare detached volumes, one
   # of each kind per check: image volumes (detached extend) and empty volumes holding a data
@@ -541,16 +579,17 @@ flip_create() {
   cp "$BEFORE" "$FLIPDIR/others-before.txt"
   KEEP=1
   echo "  kept: VM $VM, boot volume $B, empty volume $E, data volume ${D:-none}, spares: $IMGS $QS (state $STATE)"
-  echo "  next: switch $BACKEND to vmstore_qcow2_volumes = false on every host serving it and restart cinder-volume"
-  echo "        (PCD: the cluster blueprint; elsewhere test/lab/driver-swap/swap.sh option), then:"
+  echo "  next: make $BACKEND create raw volumes on every host serving it: deploy 3.0.12 or later, which ignores"
+  echo "        vmstore_qcow2_volumes (test/lab/driver-swap/swap.sh deploy), or remove the option and restart"
+  echo "        cinder-volume (PCD: the cluster blueprint; elsewhere swap.sh option), then:"
   echo "        $0 --flip-phase check <lab.env> (repeatable, keeps everything) or --flip-phase after (once, then deletes)"
 }
 flip_after() {
   local C V SE NEW r r2
-  [ -n "$QOFF" ] && [ -z "$QON" ] || [ "$FORCE" = 1 ] || { echo "  phase after needs vmstore_qcow2_volumes off for $BACKEND (FORCE=1 overrides)"; trap - EXIT; on "$CINDER_SSH" "rm -rf $RDIR"; exit 2; }
+  [ "$(empty_fmt)" = raw ] || [ "$FORCE" = 1 ] || { echo "  phase after needs $BACKEND to create raw volumes: vmstore_qcow2_volumes off, or driver 3.0.12 or later, which ignores it (driver ${DRV:-unknown}, option $(opt_state); FORCE=1 overrides)"; trap - EXIT; on "$CINDER_SSH" "rm -rf $RDIR"; exit 2; }
   ROWS=(${CREATE_ROWS[@]+"${CREATE_ROWS[@]}"})
   printf '%s\n' "$B" "$E" >> "$CREATED"
-  echo "### $(ts) flip phase after (option off; created with: $CREATE_OPTS, driver $CREATE_DRV)"
+  echo "### $(ts) flip phase after (option $(opt_state), driver ${DRV:-unknown}; created with: $CREATE_OPTS, driver $CREATE_DRV)"
   r=$(op_vm "$VM" ACTIVE)
   row F1 "cinder-volume restarted, VM keeps running" "$r" "$B" "$VM"; row F1b "cinder-volume restarted (old empty volume)" "$r" "$E" "$VM"
   [ "$r" = ok ] || return
@@ -564,11 +603,12 @@ flip_after() {
   row F7 "Extend the old volume, detached, it has a snapshot (1 to 2 GB)" "$(extend_detached "$E" 2)" "$E" "" 2
   r=$(attach "$VM" "$C"); [ "$r" = ok ] && r=$(vm_cycle "$VM" stop-start)
   row F8 "Attach the post-flip clone, stop / start" "$r" "$C" "$VM"
-  NEW=$(new_vol "$PREFIX-flip-new" "--size 1 --type $VOLUME_TYPE"); row F9 "New empty volume" "$(op_vol "$NEW" available)" "$NEW"
+  NEW=$(new_vol "$PREFIX-flip-new" "--size 1 --type $VOLUME_TYPE"); row F9 "New empty volume" "$(op_vol "$NEW" available)" "$NEW" "" "" "" "$(empty_fmt)"
 }
 
 # Phase check: what works while the records of volumes created before the switch are still
-# what phase create left (image volumes: raw file recorded qcow2 on drivers before 3.0.12),
+# what phase create left (image volumes: raw file recorded qcow2 on drivers before 3.0.11,
+# 3.0.9.1 excepted, with the option on),
 # for example between a driver swap or a PCD upgrade and the database fix. Repeatable: each
 # run uses one spare volume of each kind and puts the VM back on its host.
 next_spare() { local id; for id in $1; do grep -qx "$id" "$FLIPDIR/used" 2>/dev/null || { echo "$id"; return 0; }; done; }
@@ -585,7 +625,7 @@ vmrows() { # #, operation, op result: one row per volume of the VM
   row "${1}c" "$2 (empty volume)" "$3" "$E" "$VM"; }
 flip_check() {
   local n r m cur other h f t tn v x q p c dst C NEW moved
-  [ -n "$QOFF" ] && [ -z "$QON" ] || [ "$FORCE" = 1 ] || { echo "  phase check needs vmstore_qcow2_volumes off for $BACKEND (FORCE=1 overrides)"; trap - EXIT; on "$CINDER_SSH" "rm -rf $RDIR"; exit 2; }
+  [ "$(empty_fmt)" = raw ] || [ "$FORCE" = 1 ] || { echo "  phase check needs $BACKEND to create raw volumes: vmstore_qcow2_volumes off, or driver 3.0.12 or later, which ignores it (driver ${DRV:-unknown}, option $(opt_state); FORCE=1 overrides)"; trap - EXIT; on "$CINDER_SSH" "rm -rf $RDIR"; exit 2; }
   KEEP=1; D=${D:-}; IMGS=${IMGS:-}; QS=${QS:-}
   n=$(( $(cat "$FLIPDIR/checks" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FLIPDIR/checks"
   echo "### $(ts) flip check $n${LABEL:+: $LABEL} (kept volumes created with: $CREATE_OPTS, driver $CREATE_DRV)"
@@ -635,7 +675,7 @@ flip_check() {
       row K14 "Attach the clone, hard reboot" "$r" "$C" "$VM"; detach "$VM" "$C" >/dev/null
     else not_run K14 "Attach the clone, hard reboot" "clone failed"; fi
   else not_run K13 "Clone the data volume from an image" "no data volume (C4 failed)"; not_run K14 "Attach the clone, hard reboot" "no data volume"; fi
-  NEW=$(new_vol "$PREFIX-flip-new-k$n" "--size 1 --type $VOLUME_TYPE"); row K15 "New empty volume" "$(op_vol "$NEW" available)" "$NEW"
+  NEW=$(new_vol "$PREFIX-flip-new-k$n" "--size 1 --type $VOLUME_TYPE"); row K15 "New empty volume" "$(op_vol "$NEW" available)" "$NEW" "" "" "" "$(empty_fmt)"
 
   # K10 to K12 run last: an attach of a damaged volume (K11) must not affect K13 to K15.
   echo "### $(ts) K10 to K12: move an empty volume created before the switch to the other cinder-volume host"
@@ -675,7 +715,7 @@ case "$MODE" in
   single) single; write_matrix "one host, Platform9 steps 1 to 19" ;;
   two-host) two_host; write_matrix "two hosts, volume migrate then move the VM ($([ "$LIVE" = 1 ] && echo live || echo cold) migration)" ;;
   flip-create) flip_create; write_matrix "flip test, phase create (option on)" ;;
-  flip-after) flip_after; write_matrix "flip test, created with the option on, then switched off" ;;
+  flip-after) flip_after; write_matrix "flip test, created with the option on, then switched to raw volumes (option off, or 3.0.12 or later)" ;;
   flip-check) flip_check; write_matrix "flip check $(cat "$FLIPDIR/checks"): volumes created with the option on, used after the switch${LABEL:+ ($LABEL)}" ;;
   flip-cleanup) flip_cleanup ;;
 esac

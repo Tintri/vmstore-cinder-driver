@@ -49,16 +49,20 @@ regions with `0xc3`, and reverts.
 
 | Check | Volume | Passes when |
 | --- | --- | --- |
-| **V1** | A raw file with a raw format record, or none: normally the new empty volume when `vmstore_qcow2_volumes` is off. | The volume ends `available`, both regions hold `5a` again, and the file size and first 4 bytes are unchanged. The result also says whether the md5 equals the file at snapshot time. |
-| **V2** | A qcow2 file: the new empty volume when `vmstore_qcow2_volumes` is on. | Refused: the volume ends `error`, the file is unchanged (md5, size, regions `c3 c3`), `qemu-img check` is clean, and the cinder-volume log has `Cannot revert volume <id>`. Also passes if a future driver reverts it correctly: `available`, both regions `5a`, `qemu-img check` clean, file not smaller than at snapshot time. Fails when the file was cut short or the data is wrong, or on any other error. |
+| **V1** | A raw file with a raw format record, or none: normally the new empty volume, which 3.0.12 creates raw whatever `vmstore_qcow2_volumes` says (older drivers: when the option is off). | The volume ends `available`, both regions hold `5a` again, and the file size and first 4 bytes are unchanged. The result also says whether the md5 equals the file at snapshot time. |
+| **V2** | A qcow2 file: the new empty volume, with a driver that still creates qcow2 files (3.0.12-rc1 or older, `vmstore_qcow2_volumes` on). | Refused: the volume ends `error`, the file is unchanged (md5, size, regions `c3 c3`), `qemu-img check` is clean, and the cinder-volume log has `Cannot revert volume <id>`. Also passes if a future driver reverts it correctly: `available`, both regions `5a`, `qemu-img check` clean, file not smaller than at snapshot time. Fails when the file was cut short or the data is wrong, or on any other error. |
 | **V3** | A raw file whose format record says `qcow2`: a volume made from `IMAGE_ID`, which driver 3.0.9 wrote raw and recorded qcow2 on a backend with the option on. | As V1. Shows that the header decides, not the record. |
 
 The suite makes two volumes, `<PREFIX>-empty` and `<PREFIX>-image`, and gives each to the check
 its file header and record fit; the empty volume is used first. A check with no fitting
 volume is SKIP, with the files it found in the reason. The suite never changes
-`vmstore_qcow2_volumes`: to cover V2 on a backend with the option off, run it again on a
-backend that has it on, or flip it for the run with `test/lab/driver-swap/swap.sh option`
-(see `docs/runbooks/driver-swap.md`).
+`vmstore_qcow2_volumes` or the driver.
+
+From 3.0.12-rc2 the driver ignores `vmstore_qcow2_volumes` and creates every new empty volume
+as a raw file (VME-37), so with 3.0.12 V2 is SKIP whatever the option says: the suite cannot
+make a qcow2 volume file any more. The refusal V2 checks was measured on 2026-11-29 with the
+PR #37 build (the revert code of 3.0.12-rc1) and the option on (run history); rc2 does not
+change the revert code. Turning the option on no longer covers V2.
 
 ## Expected results
 
@@ -66,7 +70,8 @@ backend that has it on, or flip it for the run with `test/lab/driver-swap/swap.s
 | --- | --- | --- | --- |
 | 3.0.9, PCD 2026.8 (Aug P2): generic copy | PASS, byte-exact (with the option on, new empty volumes are qcow2: V1 SKIPs and the raw case is V3) | FAIL: file cut short (1074135040 -> 1073741824 bytes), `qemu-img check` rc 2 (measured by hand) | PASS: byte-exact, the record stays `qcow2` (measured by hand) |
 | 3.0.11, PCD 2026.12 (Dec): `RevertToSnapshotMixin` | FAIL: volume `error`, `FileNotFoundError` on `volume-<id>.info`, data unchanged (measured by hand) | FAIL the same way: `error`, file unchanged, but not refused by the driver | as V1, when the image volume is recorded qcow2 |
-| 3.0.12 with the VME-29 change, either Cinder | PASS (generic copy) | PASS: refused, volume `error`, file unchanged, the log names the refusal | PASS (generic copy); SKIP when the image volume is not recorded qcow2 |
+| 3.0.12-rc1 (VME-29 change), either Cinder | PASS (generic copy) | PASS with the option on: refused, volume `error`, file unchanged, the log names the refusal; SKIP with it off | PASS (generic copy); SKIP when the image volume is not recorded qcow2 |
+| 3.0.12-rc2 and later, either Cinder, any option value | PASS (generic copy, on the raw empty volume) | SKIP: no qcow2 volume file (new empty volumes are raw, VME-37) | SKIP: 3.0.12 records image volumes raw |
 
 ## Prerequisites
 
@@ -164,8 +169,8 @@ Then remove `/root/vme29-lab` on the cinder-volume host. Replace `vme29` with yo
 | V2 FAIL `volume error, file unchanged, but not refused by the driver` | The revert failed in Cinder, not in the driver; the reason is in the result. With 3.0.12 installed, check the `revert path` line: another driver is loaded. |
 | V2 FAIL with no refusal although `revert path` names the driver | The `LOG_SSH` host that handled the request has no readable log, or `CINDER_LOG` is wrong: the refusal is only in the cinder-volume log. |
 | A refused revert in production | The volume is in `error` and its file is unchanged. Reset it with `openstack volume set --state available <id>` and create a new volume from the snapshot instead. |
-| V1 SKIP `no raw volume file` | New empty volumes are qcow2 (`vmstore_qcow2_volumes` on) and the image volume is recorded qcow2: the raw case is V3. |
-| V2 SKIP `needs a qcow2 volume file` | `vmstore_qcow2_volumes` is off for the backend; see "What it tests" for covering V2. |
+| V1 SKIP `no raw volume file` | New empty volumes are qcow2 (a driver before 3.0.12-rc2, `vmstore_qcow2_volumes` on) and the image volume is recorded qcow2: the raw case is V3. |
+| V2 SKIP `needs a qcow2 volume file` | New empty volumes are raw: expected with 3.0.12-rc2 and later, which ignore `vmstore_qcow2_volumes`, and with older drivers when the option is off. See "What it tests". |
 | `other volumes or snapshots changed` lists `image-<image id>` | Cinder's image cache added an entry for `IMAGE_ID` (see "Safety and cleanup"). |
 
 ## Run history
