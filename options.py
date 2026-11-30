@@ -54,9 +54,22 @@ VMSTORE_CONNECTION_OPTS = [
                       'API interface.'),
     cfg.IntOpt('vmstore_rest_retry_count',
                default=5,
-               help='Specifies the number of times to repeat Vmstore '
-                    'RESTful API calls in case of connection errors '
-                    'or Vmstore appliance retriable errors.'),
+               min=0,
+               help='Number of extra attempts for a VMstore REST API '
+                    'request, with exponential backoff '
+                    '(vmstore_rest_backoff_factor). A request is sent '
+                    'again when it did not reach VMstore (connection '
+                    'refused, host name not resolved, or connect timeout), '
+                    'whatever its method. GET and DELETE requests are also '
+                    'sent again after a 5xx answer or a dropped '
+                    'connection. Never sent again: 4xx answers (after a '
+                    '401 the driver logs in again and sends the request '
+                    'once more), read timeouts, and TLS errors. POST '
+                    'requests that create snapshots or clones '
+                    '(cinder/snapshot, cinder/clone, and vm for remote '
+                    'clones) are never sent again once they may have '
+                    'reached VMstore. Driver setup also tries this many '
+                    'more times to reach VMstore. 0: one attempt.'),
     cfg.StrOpt('vmstore_refresh_openstack_region',
                default='',
                help='Openstack region for Vmstore hypervisor refresh call.'),
@@ -66,12 +79,19 @@ VMSTORE_CONNECTION_OPTS = [
                     'If not set, attempts to resolve from Keystone config.'),
     cfg.IntOpt('vmstore_refresh_retry_count',
                default=1,
+               min=0,
                help='Number of extra attempts for the hypervisor refresh '
-                    'request (cinder/host/refresh) when it gets no answer '
-                    '(connection error or connect timeout), HTTP 429 '
-                    '(VMstore\'s refresh queue is full) or a 5xx answer. '
-                    'Other errors and read timeouts are not retried. 0 or a '
-                    'negative value: one attempt.'),
+                    'request (POST cinder/host/refresh), with the backoff '
+                    'of vmstore_rest_backoff_factor. VMstore ignores a '
+                    'refresh for a host already in its queue, so the '
+                    'request is sent again when it did not reach VMstore '
+                    '(connection refused, host name not resolved, or '
+                    'connect timeout), after a dropped connection, and '
+                    'after a 5xx answer (VMstore answers a full refresh '
+                    'queue with HTTP 500 ERR-API-9926) or HTTP 429. Never '
+                    'sent again: other 4xx answers (after a 401 the driver '
+                    'logs in again and sends the request once more), read '
+                    'timeouts, and TLS errors. 0: one attempt.'),
     cfg.IntOpt('vmstore_get_vd_timeout',
                default=8,
                help='Specifies the timeout for attempting to get virtual '

@@ -22,6 +22,8 @@ from unittest import mock
 from oslo_concurrency import processutils
 from oslo_utils import fixture as utils_fixture
 from oslo_utils import units
+import requests
+import urllib3
 
 from cinder import context
 from cinder import exception
@@ -745,6 +747,56 @@ class VmstoreNfsDriverSnapshotTestCase(test.TestCase):
              'volume-id-1 (Filesystem is not running. Please retry); '
              'deleting the volume anyway, the snapshot stays on VMstore.'],
             self._warnings(log))
+
+    def test_delete_volume_deletes_file_when_sweep_cannot_connect(self):
+        """VME-49: a connection error in the snapshot sweep is logged.
+
+        The REST client let the requests exception out, past the sweep's
+        VmstoreException handlers, so the volume went to error_deleting
+        and its file stayed. 3.0.9 logged it and deleted the file.
+        """
+        driver = self._driver()
+        conf = self.configuration
+        conf.vmstore_rest_retry_count = 1
+        conf.vmstore_refresh_retry_count = 1
+        conf.vmstore_rest_backoff_factor = 0
+        conf.vmstore_rest_connect_timeout = 30
+        conf.vmstore_rest_read_timeout = 300
+        conf.driver_ssl_cert_verify = False
+        conf.driver_ssl_cert_path = None
+        with mock.patch('requests.Session'):
+            driver.vmstore = api.VmstoreProxy('nfs', 'b', conf)
+        driver.vmstore.update_host = mock.Mock()
+        # Forget the login and appliance requests of the constructor.
+        driver.vmstore.session.request.reset_mock()
+        refused = requests.exceptions.ConnectionError(
+            urllib3.exceptions.MaxRetryError(
+                None, '/api/v310/snapshot',
+                urllib3.exceptions.NewConnectionError(
+                    None, 'Failed to establish a new connection: '
+                          '[Errno 111] Connection refused')))
+        driver.vmstore.session.request.side_effect = refused
+        volume = mock.Mock(provider_location='192.168.1.1:/tintri/test_share',
+                           name_id='volume-id-1')
+        volume.name = 'volume-volume-id-1'
+
+        with mock.patch.object(driver, '_local_path_volume_info',
+                               return_value='/mnt/vmstore/h/v.info'), \
+                mock.patch.object(driver, '_read_info_file', return_value={}), \
+                mock.patch.object(driver, '_local_path_volume',
+                                  return_value='/mnt/vmstore/h/v'), \
+                mock.patch.object(driver, '_delete') as delete, \
+                mock.patch.object(vmstore_nfs, 'LOG') as log:
+            driver.delete_volume(volume)
+
+        delete.assert_called_once_with('/mnt/vmstore/h/v')
+        # The listing never reached VMstore, so it was sent once more.
+        self.assertEqual(2, driver.vmstore.session.request.call_count)
+        warnings = self._warnings(log)
+        self.assertEqual(1, len(warnings))
+        self.assertIn('Failed to list snapshots for volume volume-id-1',
+                      warnings[0])
+        self.assertIn('CONNECTION_ERROR', warnings[0])
 
     def test_delete_snapshot_lookup_not_found_raises_with_context(self):
         """A NotFound on the lookup cannot tell us the snapshot is gone."""
