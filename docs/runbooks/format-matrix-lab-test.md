@@ -1,6 +1,6 @@
 # Runbook: NFS volume format matrix lab test (VME-29)
 
-Script: `test/lab/format-matrix/run.sh`. Issue: [VME-29](https://ime-ddn.atlassian.net/browse/VME-29).
+Script: `test/lab/format-matrix/run.sh`. Issue: VME-29.
 Driver changes and option flips for a run: [driver-swap.md](driver-swap.md).
 
 ## What it tests
@@ -18,9 +18,9 @@ records, at each step, three formats that must agree:
 
 A record that disagrees with the file breaks VMs on the next Nova refresh (cold or live
 migration, resize, hard reboot) once Nova stops probing the file itself. Platform9 asked
-Tintri to run the matrix on VMstore with `vmstore_qcow2_volumes = false` on Aug P2 (driver
-3.0.9 with their Nova patch) and on Dec (driver 3.0.11 or later, without the patch), and to
-report failures. This script runs the same steps and writes the same table.
+Tintri to run the matrix on VMstore with `vmstore_qcow2_volumes = false` on PCD 2026.8 (driver
+3.0.9, with Platform9's Nova file-format check) and on PCD 2026.12 (driver 3.0.11 or later,
+without that check), and to report failures. This script runs the same steps and writes the same table.
 
 ## Modes
 
@@ -92,7 +92,7 @@ whenever the move completed, even if K10 found the data damaged: they record wha
 and a detached extend do with the file as the move left it. If the VM is not ACTIVE after
 K12, the check resets it and hard reboots it, so the next check starts from a running VM.
 Rows the lab cannot run (one compute or cinder-volume host) are n/a. The report states the driver, the option and whether Nova
-probes the file format (Platform9's PCD-4550 patch, in Aug releases).
+probes the file format (Platform9's Nova file-format check, in PCD 2026.8 releases).
 
 ### Result of a row
 
@@ -145,7 +145,7 @@ head `matrix.md`. Hosts that disagree are reported.
 ```bash
 cd test/lab/format-matrix
 cp lab.env.example my-lab.env           # placeholders: fill in your lab; keep it out of the repo
-PCD_RELEASE="Aug P2" ./run.sh my-lab.env            # one host, about 30 minutes
+PCD_RELEASE="2026.8" ./run.sh my-lab.env            # one host, about 30 minutes
 ./run.sh --two-host my-lab.env                      # two hosts, about 30 minutes
 ```
 
@@ -169,7 +169,7 @@ unset rather than `false`) on every cinder-volume host serving the backend and r
 cinder-volume. On PCD change it in the cluster blueprint: a hand edit of `cinder.conf` is
 rewritten within seconds (see `driver-swap.md`). oslo.config logs its own deprecation notice
 whenever the option is present, even when it is false; the driver's warning appears only when
-it is true, and from 3.0.12 says that it is ignored.
+it is true, and from 3.0.12-rc2 says that it is ignored.
 
 Out-of-sync check instead of phase after (two-host lab.env for K5 to K8 and K10 to K12):
 

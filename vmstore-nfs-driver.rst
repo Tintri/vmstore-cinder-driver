@@ -5,11 +5,11 @@ VMstore Openstack Cinder Driver (NFS)
 Compatibility Matrix
 ====================
 
-================== ==================
-Vmstore version    CSI driver version
-================== ==================
->=6.0.1.1          >=3.0.2
-================== ==================
+================== =====================
+Vmstore version    Cinder driver version
+================== =====================
+>=6.0.1.1          >=3.0.10
+================== =====================
 
 Prerequisites
 =============
@@ -73,7 +73,7 @@ Configuration Parameters
      - Vmstore data IP for volume mount, IO operations.
    * - ``vmstore_user``
      - String
-     - ``2240``
+     - ``admin``
      - yes
      - Username to connect to Vmstore REST API interface.
    * - ``vmstore_password``
@@ -100,7 +100,7 @@ Configuration Parameters
      - Int
      - ``5``
      - no
-     - Specifies the number of times to repeat Vmstore REST API calls in case of connection errors or retriable errors.
+     - Number of extra attempts for a VMstore REST request (minimum 0). A request that cannot have reached VMstore (the connection failed) is sent again. GET and DELETE requests are also sent again after a 5xx answer; a request that creates a snapshot or a remote clone is not sent again once it may have reached VMstore. A 4xx answer or a read timeout is not retried. The hypervisor refresh has its own budget, ``vmstore_refresh_retry_count``.
    * - ``vmstore_refresh_retry_count``
      - Int
      - ``1``
@@ -128,7 +128,7 @@ Configuration Parameters
      - Human-readable description for the backend.
    * - ``vmstore_refresh_openstack_region``
      - String
-     - ``RegionOne``
+     - (empty)
      - no
      - OpenStack region for Vmstore hypervisor refresh call.
    * - ``vmstore_openstack_hostname``
@@ -140,9 +140,11 @@ Configuration Parameters
 Volume Format
 =============
 
-From 3.0.12 (rc2 and later) every new empty volume is a raw file recorded
-``raw``, whatever ``vmstore_qcow2_volumes`` says, and so is every volume
-created from an image. The option is deprecated and ignored: a backend with
+From 3.0.12 (rc2 and later) every new empty volume that is not encrypted is
+a raw file recorded ``raw``, whatever ``vmstore_qcow2_volumes`` says, and so
+is every volume created from an image. Encrypted volumes start differently
+and are handled as raw; see the bullet below. The option is deprecated and
+ignored: a backend with
 it set to ``True`` logs one warning that it is ignored, and the backend
 always reports the pool capability ``vmstore_qcow2_volumes: False``. VMstore
 takes snapshots and clones on the array and raw volumes are sparse files, so
@@ -178,10 +180,33 @@ the file and break VMs on their next migrate, resize or hard reboot.
   same VMstore share copies nothing; the file stays and only the volume's
   host changes, so qcow2 volumes keep their format and record. To another
   share or array, a qcow2 file is refused (Cinder's generic copy would cut
-  it), and a raw file is copied by Cinder only if the destination reports
-  creating raw volumes (``vmstore_qcow2_volumes: False``, 3.0.12 or later).
-  Do not use ``--force-host-copy`` for qcow2 volumes: it bypasses the
-  driver.
+  it). A raw file is left to Cinder's generic copy; when the destination is
+  a VMstore backend, only if it reports creating raw volumes
+  (``vmstore_qcow2_volumes: False``, 3.0.12 or later). Cinder skips
+  ``migrate_volume`` and goes straight to its generic copy for
+  ``--force-host-copy`` and for a retype that migrates the volume: from
+  3.0.12-rc2 the driver refuses that copy for a qcow2 file, and any generic
+  copy that would change the volume's encryption.
+- **Encrypted volumes** (a volume type with encryption) do not start as raw
+  files, and the driver handles them as raw whatever their format record
+  says:
+
+  - Cinder creates a new empty encrypted volume as a small qcow2
+    placeholder with LUKS inside (about 2.3 MB for a 1 GB volume), recorded
+    ``raw``. Drivers before 3.0.12 could record ``qcow2`` for it; the record
+    does not matter.
+  - On its first attach, before Nova opens it, the driver grows the file to
+    the volume size and logs the warning ``smaller than its size`` for it.
+    Nova then reformats it as a raw LUKS file, and the guest sees the volume
+    size minus the LUKS header.
+  - A volume created from an image with an encrypted volume type is written
+    by the driver as a raw LUKS file of the volume size (3.0.12-rc2 and
+    later).
+  - Extend grows the file with ``truncate``, revert goes through Cinder's
+    generic copy, and migration follows the raw rules above. Cinder's
+    generic copy is refused when it would change the volume's encryption (a
+    retype between an encrypted and an unencrypted type, or between
+    different encryption settings).
 - **Converting existing qcow2 volumes to raw** is a separate, VMstore-side
   procedure, not part of the driver.
 

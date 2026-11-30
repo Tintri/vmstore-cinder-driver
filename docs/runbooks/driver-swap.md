@@ -3,7 +3,7 @@
 Scripts: `test/lab/driver-swap/swap.sh` (workstation), `host-driver.sh` and `host-option.sh`
 (copied to and run on each cinder-volume host). Used by the lab suites under `test/lab/` when a
 run needs a driver other than the one installed, or a different `vmstore_qcow2_volumes` (which
-matters only for drivers before 3.0.12: from 3.0.12-rc2 the driver ignores it).
+matters only for drivers before 3.0.12-rc2: from 3.0.12-rc2 the driver ignores it).
 
 ## Before you start: restart impact
 
@@ -28,8 +28,8 @@ On each host, `/root/<PREFIX>-driver-swap/` (keep the same `PREFIX` until the ro
   a `RECORD`. The first backup of each file is its pre-test copy.
 - `history.log`: one line per change.
 
-The driver directory is the one the cinder-volume service's own Python imports (on PCD Aug and
-later under `lib/python3.12`; an old copy under `lib/python3.9` is ignored by the service, and
+The driver directory is the one the cinder-volume service's own Python imports (on PCD 2026.8
+and later under `lib/python3.12`; an old copy under `lib/python3.9` is ignored by the service, and
 `status` lists it as unused).
 
 ## Deploy a build
@@ -62,7 +62,7 @@ it) and leaves the rest of the file byte for byte; the file is backed up first, 
 restart restores it.
 
 From 3.0.12-rc2 the driver ignores the option: every new empty volume is a raw file whatever
-it says (VME-37). Changing it for a test matters only with a driver before 3.0.12, for example
+it says (VME-37). Changing it for a test matters only with a driver before 3.0.12-rc2, for example
 3.0.9 with the option on to make the qcow2 volumes of the flip test's phase create
 (`format-matrix-lab-test.md`). To switch a backend for good, remove the line on every
 cinder-volume host that serves the backend and restart cinder-volume; on PCD, remove it in the
@@ -70,7 +70,7 @@ cluster blueprint (a hand edit is rewritten, see below). Leave it unset rather t
 oslo.config logs its own deprecation notice whenever the option is present, even when it is
 false, while the driver's own warning appears only when it is true.
 
-**On PCD, use the cluster blueprint.** Measured 2026-11-26 on PCD 2026.8 (Aug P2): PCD's
+**On PCD, use the cluster blueprint.** Measured 2026-11-26 on PCD 2026.8: PCD's
 host agent rewrote `cinder.conf` from the blueprint 9 to 12 seconds after a hand edit, before
 the restart, so cinder-volume came back with the old value. `host-option.sh` now waits
 `OPTION_SETTLE_SECONDS` (default 45) after its edit and stops without restarting if the file

@@ -5,7 +5,7 @@ Merged findings from two independent reviews:
 - **Review 2** (Architecture Review 01 PDF, 2026-06-21): candidates PDF-1–PDF-4
 
 Candidates D (dead `vmstore_get_vd_timeout` option) is already fixed.
-Candidates A+B are in progress (this plan's first item).
+Candidates A+B are done (3.0.10, this plan's first item).
 
 ---
 
@@ -185,7 +185,7 @@ once.
 | # | Candidate | Source | Status |
 |---|---|---|---|
 | 0 | Dead `vmstore_get_vd_timeout` option (D) | Review 1 | **Done** |
-| 1 | Transport layer: proxy dispatch + request engine (A+B) | Review 1 | **In progress** |
+| 1 | Transport layer: proxy dispatch + request engine (A+B) | Review 1 | **Done** (3.0.10) |
 | 2 | NFS Share inventory module (PDF-2) | PDF | Next |
 | 3 | Clone pipeline collapse (PDF-1 / F) | PDF + Review 1 | After PDF-2 |
 | 4 | VMstore Snapshot Catalog (PDF-3 / C) | PDF + Review 1 | After clone collapse |
@@ -209,7 +209,7 @@ Updated 2026-11-26 (first version 2026-06-21). Tracking: VME-8 is split into one
 | **Multi-attach** | pool stat `multiattach: True` | **ACHIEVABLE** | None | VME-35 | NFS is multi-mount; check every attach-path step with a second live attachment. |
 | **Image cache** | `clone_image` | **ACHIEVABLE** | None (existing clone call) | VME-36 | NetApp's biggest speed win: volumes from an image are array clones of a cached copy. |
 | **Generic volume groups and group snapshots** | `create_group`, `delete_group`, `update_group`, `create_group_snapshot`, `delete_group_snapshot`, `create_group_from_src` | ACHIEVABLE (non-atomic) / NEEDS_VMSTORE_API (crash-consistent) | Atomic snapshot of several files | VME-38 | Group CRUD needs no array call; group snapshot as a loop of single snapshots until the atomic endpoint exists. Replaces the deprecated consistency group API. |
-| **Revert to snapshot** | `revert_to_snapshot` | **NEEDS_VMSTORE_API** (clean) | Restore in place, or clone to a destination file path | VME-41 | Today Cinder falls back to a byte copy. Clone plus rename over the live file is the VMTS-279 risk; until the endpoint exists, refuse qcow2 reverts clearly. |
+| **Revert to snapshot** | `revert_to_snapshot` | **3.0.12** (raw, through Cinder's copy) / **NEEDS_VMSTORE_API** (clean) | Restore in place, or clone to a destination file path | VME-29, VME-41 | 3.0.12 reverts a raw file through Cinder's generic byte copy and refuses a qcow2 file before touching it (VME-29). An array-native revert needs the endpoint: clone plus rename over the live file is the VMTS-279 risk. |
 | **Manage and unmanage** | `manage_existing`, `manage_existing_get_size`, `unmanage` (and snapshot variants) | ACHIEVABLE | None (association refresh) | VME-42 | Adopting a file renames it into `volume-<id>`: same rename question as revert until the VMstore team confirms. |
 | **QoS** | `QoS_support`, QoS on create, clone, retype | **TO CONFIRM** | Per-file QoS, or a volume to service-group mapping | VME-43 | VMstore exposes QoS on service groups; confirm whether per-file QoS works without the VM association. |
 | **Volume replication** | `failover_host`, `enable_replication`, `disable_replication`, `failover_replication` | **NEEDS_VMSTORE_API** | Replication relationship, failover and promote endpoints | VME-44 | Largest gap; the existing replication path for cross-backend volume from snapshot is a starting point, not a relationship. |

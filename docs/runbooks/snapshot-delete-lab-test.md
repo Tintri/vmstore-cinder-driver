@@ -1,6 +1,6 @@
 # Runbook: snapshot delete lab test (VME-34)
 
-Script: `test/lab/snapshots/run.sh`. Issue: [VME-34](https://ime-ddn.atlassian.net/browse/VME-34) (action item of VMTS-279).
+Script: `test/lab/snapshots/run.sh`. Issue: VME-34 (action item of VMTS-279).
 
 ## What it tests
 
@@ -145,4 +145,4 @@ created by 3.0.11, by hand, on the CLI host:
 
 | Date | Lab | Driver | S1 | S2 | S3 | S4 | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 2026-11-26 | lab A, PCD 2026.8 (Aug P2), `vmstore_qcow2_volumes = true` | 3.0.9 | FAIL | PASS | FAIL | PASS | Baseline. S3: VMstore snapshot left on the array after the clone and parent were deleted (removed by the script's cleanup). Cleanup complete, other objects unchanged. |
+| 2026-11-26 | lab A, PCD 2026.8, `vmstore_qcow2_volumes = true` | 3.0.9 | FAIL | PASS | FAIL | PASS | Baseline. S3: VMstore snapshot left on the array after the clone and parent were deleted (removed by the script's cleanup). Cleanup complete, other objects unchanged. |

@@ -939,7 +939,7 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         temporary volume from the snapshot (a VMstore clone) copied over
         the volume, exactly the volume size. That is the whole of a raw
         file, and the result matched the snapshot byte for byte (lab, PCD
-        Aug P2). A qcow2 file is larger than the volume size, so the same
+        2026.8). A qcow2 file is larger than the volume size, so the same
         copy cut it short and the end of the disk was lost: a file with a
         qcow2 header is refused before it is touched, and so is a file
         whose format cannot be read. The header decides, not the recorded
@@ -955,7 +955,7 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         Defining this also replaces the NFS revert that some Cinder builds
         give NfsDriver (RevertToSnapshotMixin, PCD 2026.12). It reads a
         snapshot info file VMstore volumes never have, so every revert
-        failed and left the volume in error (lab, PCD Dec).
+        failed and left the volume in error (lab, PCD 2026.12).
 
         A refused revert leaves the volume in error in Cinder with its file
         unchanged; Cinder has no other state for a failed revert.
@@ -2509,8 +2509,9 @@ class VmstoreNfsDriver(nfs.NfsDriver):
                          'size': volume.size})
             return
         LOG.warning('Volume %(vol)s file is %(actual)s bytes, smaller than '
-                    'its size %(size)sG (an online extend was not applied '
-                    'by Nova); growing it before attach.',
+                    'its size %(size)sG (an online extend Nova did not '
+                    'apply, or an encrypted volume before its first '
+                    'attach); growing it before attach.',
                     {'vol': volume.id, 'actual': actual,
                      'size': volume.size})
         self._grow_volume_file(volume, path, file_format, volume.size, info)

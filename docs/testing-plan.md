@@ -47,10 +47,10 @@ tox -e py3 -- cinder/tests/unit/volume/drivers/vmstore
 
 | File | Line | Issue |
 |---|---|---|
-| `test_nfs.py` | 92 | `assertEqual('3.0.3', ...)` — hardcoded version, now fails (current: 3.0.10). Change to `assertEqual(vmstore_nfs.VmstoreNfsDriver.VERSION, ...)` or use a constant. |
-| `test_nfs.py` | all | `_get_virtual_disk_with_retry`, `_wait_for_snapshot` backoff paths not tested |
-| `test_api.py` | — | `_next_link` not tested; paginated GET with >2 pages not tested |
-| `test_utils.py` | — | Keystone fallback path (catalog miss → parse `auth_url`) not tested |
+| `test_nfs.py` | all | `_wait_for_snapshot` backoff path (doubling, cap at `vmstore_snapshot_max_delay`, timeout) not tested; `_get_virtual_disk_with_retry` is covered since 3.0.12 (VME-34) |
+| `test_api.py` | all | `_next_link` not tested on its own; paginated GET with more than 2 pages not tested |
+
+The hardcoded version check and the Keystone fallback (catalog miss, then parse `auth_url`) listed here before are fixed and covered.
 
 **Coverage target:** ≥ 85 % line coverage on `nfs.py`, `api.py`, `utils.py`.
 

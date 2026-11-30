@@ -2,7 +2,7 @@
 
 ## Compatibility matrix
 
-|Vmstore version|CSI driver version|
+|Vmstore version|Cinder driver version|
 |---|---|
 |>=6.0.1.1|>=3.0.10|
 
@@ -64,7 +64,7 @@ volume_backend_name = vmstore
 |`vmstore_rest_connect_timeout`|Float|`30`|no|Specifies the time limit (in seconds) to establish connection to Vmstore REST API interface.|
 |`vmstore_rest_read_timeout`|Float|`300`|no|Specifies the time limit (in seconds) for Vmstore REST API interface to send a response.|
 |`vmstore_rest_backoff_factor`|Float|`1`|no|Specifies the backoff factor to apply between connection attempts to Vmstore REST API interface.|
-|`vmstore_rest_retry_count`|Int|`5`|no|Specifies the number of times to repeat Vmstore REST API calls in case of connection errors or retriable errors.|
+|`vmstore_rest_retry_count`|Int|`5`|no|Number of extra attempts for a VMstore REST request (minimum 0). A request that cannot have reached VMstore (the connection failed) is sent again. GET and DELETE requests are also sent again after a 5xx answer; a request that creates a snapshot or a remote clone is not sent again once it may have reached VMstore. A 4xx answer or a read timeout is not retried. The hypervisor refresh has its own budget, `vmstore_refresh_retry_count`.|
 |`vmstore_refresh_retry_count`|Int|`1`|no|Specifies the number of times to repeat Vmstore RESTful API call to cinder/host/refresh in case of connection errors or Vmstore appliance retriable errors.|
 |`vmstore_qcow2_volumes`|Boolean|`False`|no|**Deprecated since 3.0.12 and ignored from 3.0.12 (rc2 and later): remove the line, leave it unset.** New volumes are always raw; `True` only logs a warning. Before 3.0.12 it created new volumes as qcow2 files. See [Volume format: raw](#volume-format-raw).|
 |`vmstore_mount_point_base`|String|`$state_path/mnt`|no|Base directory containing NFS share mount points.|
@@ -75,49 +75,54 @@ volume_backend_name = vmstore
 |`vmstore_stats_cache_period`|Int|59|no|Period in seconds for caching volume statistics. Stats will be refreshed only if the cache is older than this value. Set to 0 to disable caching.|
 |`vmstore_online_extend_nova_check`|Boolean|`True`|no|When extending an attached qcow2 volume, ask Nova whether every attached instance is shut off and, if so, resize the file in the driver. Requires the `[nova]` section credentials. If disabled, attached qcow2 volumes are always left to Nova to resize.|
 |`vmstore_nova_api_timeout`|Int|`30`|no|Timeout in seconds for the Nova API call used by `vmstore_online_extend_nova_check`.|
-|`vmstore_get_vd_timeout`|Int|`8`|no|Maximum time in seconds to wait for a single virtual disk lookup attempt.|
-|`vmstore_virtual_disk_retries`|Int|`3`|no|Number of retries for virtual disk lookup before failing. Retries use exponential backoff; a failed lookup triggers a hypervisor refresh, limited by `vmstore_refresh_cooldown`.|
+|`vmstore_get_vd_timeout`|Int|`8`|no|Cap in seconds on the sleep between two virtual disk lookups. The sleep starts at `vmstore_snapshot_poll_initial_delay` and doubles after each failed lookup. Despite its name, it is not a timeout on a lookup request.|
+|`vmstore_virtual_disk_retries`|Int|`3`|no|Number of virtual disk lookups before failing (lookups, not retries: `3` means at most 3 lookups). The sleep between lookups grows exponentially up to `vmstore_get_vd_timeout`; a failed lookup triggers a hypervisor refresh, limited by `vmstore_refresh_cooldown`.|
 |`vmstore_refresh_cooldown`|Int|`600`|no|After a failed virtual disk lookup, refresh the hypervisor for that volume at most once per this many seconds; lookups still retry. `0` refreshes before every retry, as before 3.0.12.|
-|`vmstore_snapshot_poll_timeout`|Int|`30`|no|Maximum total time in seconds to poll for a snapshot to appear in the VMstore index after creation.|
-|`vmstore_snapshot_poll_initial_delay`|Float|`0.5`|no|Initial delay in seconds between snapshot poll attempts. Doubles on each retry up to `vmstore_snapshot_max_delay`.|
-|`vmstore_snapshot_max_delay`|Float|`12.0`|no|Cap in seconds on the exponential backoff delay for snapshot polling.|
+|`vmstore_snapshot_poll_timeout`|Int|`30`|no|Maximum total time in seconds to poll for a snapshot by name when the driver has no VMstore UUID for it (see [Snapshot polling](#snapshot-polling)).|
+|`vmstore_snapshot_poll_initial_delay`|Float|`0.5`|no|First sleep in seconds between two snapshot polls, doubled after each up to `vmstore_snapshot_max_delay`. Also the first sleep between two virtual disk lookups, doubled up to `vmstore_get_vd_timeout`.|
+|`vmstore_snapshot_max_delay`|Float|`12.0`|no|Cap in seconds on the sleep between two snapshot polls.|
 |`vmstore_use_volume_locks`|Boolean|`True`|no|When True, coordination locks are scoped per volume, allowing concurrent operations on different volumes. Set to False for legacy backend-wide locking.|
-|`cross_backend_clone_use_repl_path`|Boolean|`False`|no|Controls how a volume is created from a snapshot that resides on a different VMstore backend. When False (default), the clone is created on the source backend and the file is moved to the destination. When True, the driver attempts to use a VMstore replication path to remotely clone the data, and falls back to the file-move workflow if no replication path from the source to the destination backend exists.|
+|`cross_backend_clone_use_repl_path`|Boolean|`False`|no|Controls how a volume is created from a snapshot that resides on a different VMstore backend. When False (default), the clone is created on the source backend and the file is moved to the destination. When True, the driver attempts to use a VMstore replication path to remotely clone the data, and falls back to the file-move workflow if no replication path from the source to the destination backend exists. **Not supported for production in 3.0.12** (see [Cross-backend clone](#cross-backend-clone)): leave it `False`, and do not set it to `True` on TxOS 6.0.x.|
 |`vmstore_task_timeout`|Int|`86400`|no|Maximum time in seconds to wait for a VMstore async task (such as a replication-path remote clone) to complete. Defaults to 24 hours.|
 |`vmstore_task_poll_interval`|Int|`5`|no|Interval in seconds between polls while waiting for a VMstore async task to complete.|
 
 ### Volume format: raw
 
-From 3.0.12 (rc2 and later) every new empty volume is a raw file recorded `raw`, whatever `vmstore_qcow2_volumes` says, and so is every volume created from an image. The option is deprecated and ignored: a backend with it set to `True` logs one warning that it is ignored, and the backend always reports the pool capability `vmstore_qcow2_volumes: False`. VMstore takes snapshots and clones on the array and raw volumes are sparse files, so qcow2 adds nothing, while with qcow2 the format Cinder records can drift from the file and break VMs on their next migrate, resize or hard reboot.
+From 3.0.12 (rc2 and later) every new empty volume that is not encrypted is a raw file recorded `raw`, whatever `vmstore_qcow2_volumes` says, and so is every volume created from an image. Encrypted volumes start differently and are handled as raw; see the bullet below. The option is deprecated and ignored: a backend with it set to `True` logs one warning that it is ignored, and the backend always reports the pool capability `vmstore_qcow2_volumes: False`. VMstore takes snapshots and clones on the array and raw volumes are sparse files, so qcow2 adds nothing, while with qcow2 the format Cinder records can drift from the file and break VMs on their next migrate, resize or hard reboot.
 
 - **Remove the option.** Delete the `vmstore_qcow2_volumes` line from the backend's section on every cinder-volume host that serves the backend, then restart cinder-volume on each of them. Leave it unset rather than `False`: oslo.config logs its own deprecation notice whenever the option is present, even when it is `False`; the driver's warning appears only when it is `True`. On Platform9 PCD, change it in the cluster blueprint: a hand edit of `cinder.conf` is rewritten.
 - **Clones and volumes from snapshots** are array copies of their source file, so they are not always raw. A copy of an existing qcow2 volume is still a qcow2 file, and it gets no format record: a new volume inherits its source's record only when that record is `raw`.
 - **Existing qcow2 volumes keep working** side by side with raw ones (attach, extend, snapshots, clones, migration within the share), except for revert: **in 3.0.12, revert to snapshot works for raw files only.** A qcow2 file is refused and left unchanged; Cinder marks the volume `error`, and since its data is intact an administrator can set it back with `cinder reset-state --state available <volume>`. To get the snapshot's data, create a new volume from the snapshot.
 - **Old format records.** With `vmstore_qcow2_volumes` on, every driver before 3.0.11 except 3.0.9.1 recorded volumes created from an image as `qcow2`, although their files are raw. 3.0.12 handles them as raw (attach, extend and migrate trust a raw file over a stale `qcow2` record) but never rewrites a record. The platform operator has to correct the Cinder and Nova records; on Platform9 PCD that is a Platform9 database update.
-- **Volume migration (3.0.12):** moving a volume to a host that serves the same VMstore share copies nothing; the file stays and only the volume's host changes, so qcow2 volumes keep their format and record. To another share or array, a qcow2 file is refused (Cinder's generic copy would cut it), and a raw file is copied by Cinder only if the destination reports creating raw volumes (`vmstore_qcow2_volumes: False`, 3.0.12 or later). Do not use `--force-host-copy` for qcow2 volumes: it bypasses the driver.
+- **Volume migration (3.0.12):** moving a volume to a host that serves the same VMstore share copies nothing; the file stays and only the volume's host changes, so qcow2 volumes keep their format and record. To another share or array, a qcow2 file is refused (Cinder's generic copy would cut it). A raw file is left to Cinder's generic copy; when the destination is a VMstore backend, only if it reports creating raw volumes (`vmstore_qcow2_volumes: False`, 3.0.12 or later). Cinder skips `migrate_volume` and goes straight to its generic copy for `--force-host-copy` and for a retype that migrates the volume: from 3.0.12-rc2 the driver refuses that copy for a qcow2 file, and any generic copy that would change the volume's encryption.
+- **Encrypted volumes** (a volume type with encryption) do not start as raw files, and the driver handles them as raw whatever their format record says:
+  - Cinder creates a new empty encrypted volume as a small qcow2 placeholder with LUKS inside (about 2.3 MB for a 1 GB volume), recorded `raw`. Drivers before 3.0.12 could record `qcow2` for it; the record does not matter.
+  - On its first attach, before Nova opens it, the driver grows the file to the volume size and logs the warning `smaller than its size` for it. Nova then reformats it as a raw LUKS file, and the guest sees the volume size minus the LUKS header.
+  - A volume created from an image with an encrypted volume type is written by the driver as a raw LUKS file of the volume size (3.0.12-rc2 and later).
+  - Extend grows the file with `truncate`, revert goes through Cinder's generic copy, and migration follows the raw rules above. Cinder's generic copy is refused when it would change the volume's encryption (a retype between an encrypted and an unencrypted type, or between different encryption settings).
 - **Converting existing qcow2 volumes to raw** is a separate, VMstore-side procedure, not part of the driver.
 
 Design and plan (deprecated in 3.0.12, raw enforced for new volumes from 3.0.12 rc2, then removal): [ADR-0005](docs/adr/0005-raw-volumes-qcow2-deprecated.md).
 
 ### Performance Tuning
 
-After a volume or snapshot is created, VMstore may take a moment to populate its internal index. The driver uses exponential backoff and retries to wait for this—controlled by the options below. These defaults are calibrated for a local-network deployment; high-latency or bursty environments benefit from higher values.
+After a volume or snapshot is created, VMstore may take a moment to populate its internal index. The driver uses exponential backoff and retries to wait for this, controlled by the options below. These defaults are calibrated for a local-network deployment; high-latency or bursty environments benefit from higher values.
 
 #### Virtual disk rediscovery
 
 When a create or clone operation completes, the driver queries VMstore for the resulting virtual disk. If it is not yet visible, the driver fires a hypervisor refresh (at most once per `vmstore_refresh_cooldown` per volume) and retries with exponential backoff:
 
-- `vmstore_virtual_disk_retries` — how many times to retry before failing (default: 3)
-- `vmstore_get_vd_timeout` — per-attempt lookup timeout in seconds (default: 8)
+- `vmstore_virtual_disk_retries`: how many lookups before failing, the first one included (default: 3)
+- `vmstore_get_vd_timeout`: cap in seconds on the sleep between two lookups (default: 8). The sleep starts at `vmstore_snapshot_poll_initial_delay` and doubles after each failed lookup; this is not a timeout on the lookup request
 - `vmstore_refresh_cooldown`: at most one hypervisor refresh per volume in this many seconds (default: 600). A volume that stays missing is usually one whose association VMstore has lost (alert LOG-VCACHE-0067); refreshing it before every retry only loads the array.
 
 #### Snapshot polling
 
-After requesting a snapshot, the driver polls until it appears. Backoff starts at `vmstore_snapshot_poll_initial_delay` and doubles each cycle, capped at `vmstore_snapshot_max_delay`, until `vmstore_snapshot_poll_timeout` is reached:
+`create_snapshot` does not poll: it takes the VMstore snapshot UUID from VMstore's answer and records it in the Cinder snapshot's `provider_id`, and deleting the snapshot or creating a volume from it uses that UUID. The driver polls the snapshot list by name only when it has no UUID for a snapshot: a snapshot created by a driver before 3.0.12 (no `provider_id`), the temporary snapshot of a volume clone when VMstore's answer holds no UUID, and the source snapshot of a cross-backend clone. Backoff starts at `vmstore_snapshot_poll_initial_delay` and doubles each cycle, capped at `vmstore_snapshot_max_delay`, until `vmstore_snapshot_poll_timeout` is reached:
 
-- `vmstore_snapshot_poll_timeout` — total polling window in seconds (default: 30)
-- `vmstore_snapshot_poll_initial_delay` — first poll delay in seconds (default: 0.5)
-- `vmstore_snapshot_max_delay` — maximum single sleep in seconds (default: 12.0)
+- `vmstore_snapshot_poll_timeout`: total polling window in seconds (default: 30)
+- `vmstore_snapshot_poll_initial_delay`: first poll delay in seconds (default: 0.5)
+- `vmstore_snapshot_max_delay`: maximum single sleep in seconds (default: 12.0)
 
 #### Concurrency
 
@@ -125,10 +130,14 @@ After requesting a snapshot, the driver polls until it appears. Backoff starts a
 
 #### Cross-backend clone
 
-When a volume is created from a snapshot that lives on a *different* VMstore backend, the driver clones the data across backends. Two workflows are available, selected per backend by `cross_backend_clone_use_repl_path`:
+When a volume is created from a snapshot that lives on a *different* VMstore backend, the driver clones the data across backends.
 
-- **File move (default, `False`)** — the driver clones the snapshot on the source VMstore, then moves the resulting file to the destination share. This works between any two backends with no additional VMstore configuration.
-- **Replication path (`True`)** — the driver uses the VMstore's native replication infrastructure to remotely clone the snapshot directly to the destination. This requires a configured replication path from the source to the destination VMstore; if none exists, the driver logs a warning and falls back to the file-move workflow above. The wait for the remote clone task is bounded by `vmstore_task_timeout` and polled every `vmstore_task_poll_interval` seconds.
+**Not supported for production in 3.0.12.** Keep Cinder's `snapshot_same_host = true` (the default): Cinder then creates a volume from a snapshot on the snapshot's own backend and never takes this path. Do not set `cross_backend_clone_use_repl_path = true` on TxOS 6.0.x.
+
+Two workflows are available, selected per backend by `cross_backend_clone_use_repl_path`:
+
+- **File move (default, `False`):** the driver clones the snapshot on the source VMstore, then moves the resulting file to the destination share. This works between any two backends with no additional VMstore configuration.
+- **Replication path (`True`):** the driver uses the VMstore's native replication infrastructure to remotely clone the snapshot directly to the destination. This requires a configured replication path from the source to the destination VMstore; if none exists, the driver logs a warning and falls back to the file-move workflow above. The wait for the remote clone task is bounded by `vmstore_task_timeout` and polled every `vmstore_task_poll_interval` seconds; a task that does not end in success fails the create.
 
 #### Environment profiles
 
@@ -143,7 +152,8 @@ When a volume is created from a snapshot that lives on a *different* VMstore bac
 Since 3.0.12 the driver reports `online_extend_support`, so `cinder extend` (API microversion 3.42 or later) works on `in-use` volumes. The guest sees the new size without a restart; growing the partition and filesystem inside the guest is still up to the user.
 
 - **raw volumes:** the driver grows the file, then Nova resizes the guest disk.
-- **qcow2 volumes:** the driver never modifies the file while an instance may be using it (VMstore shares are mounted `nolock`, so the Cinder host cannot see qemu's lock). Nova/qemu resizes it. If the instance is shut off, Nova skips the resize; the driver then resizes the file itself after Nova confirms the instance is shut off (`vmstore_online_extend_nova_check`). Otherwise the file is grown before the volume's next attach (attach, unshelve or cold migration); starting or rebooting the instance does not apply it, and the driver logs a warning.
+- **qcow2 volumes:** the driver never modifies the file while an instance may be using it (VMstore shares are mounted `nolock`, so the Cinder host cannot see qemu's lock). Nova/qemu resizes it. If the instance is shut off, Nova skips the resize; the driver then resizes the file itself after Nova confirms the instance is shut off (`vmstore_online_extend_nova_check`). Otherwise the file is grown before the volume's next attach (attach, unshelve or cold migration); starting or rebooting the instance does not apply it.
+- **Attach-time grow:** on a new attach, a file smaller than the volume size is grown first, under the volume lock, unless another attachment is already attached. The driver logs a warning: `Volume <id> file is <n> bytes, smaller than its size <size>G (an online extend Nova did not apply, or an encrypted volume before its first attach); growing it before attach.` Every encrypted volume logs it once, on its first attach (see [Volume format: raw](#volume-format-raw)).
 - For a running instance, Cinder reports success once it has notified Nova; if Nova's resize then fails, the error is only in Nova's instance actions and logs.
 - The driver never shrinks a file: an extend to a size smaller than the current file fails.
 - A failed extend leaves the volume at its original size and data; Cinder marks it `error_extending`, and an administrator can recover it with `cinder reset-state --state in-use <volume>`. The exception is an instance started while its qcow2 file was being resized offline: the extend fails after the resize, and the image should be checked with `qemu-img check` first.

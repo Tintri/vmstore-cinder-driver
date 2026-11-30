@@ -1,7 +1,7 @@
 # Runbook: extend of attached volumes lab test (VME-10)
 
-Script: `test/lab/volume-extend/run.sh`. Issues: [VME-10](https://ime-ddn.atlassian.net/browse/VME-10)
-(support request [VMTS-243](https://ime-ddn.atlassian.net/browse/VMTS-243)). Design: `docs/adr/0004`,
+Script: `test/lab/volume-extend/run.sh`. Issues: VME-10
+(support request VMTS-243). Design: `docs/adr/0004`,
 PR #16.
 
 ## What it tests

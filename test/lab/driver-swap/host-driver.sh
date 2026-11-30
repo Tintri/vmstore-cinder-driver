@@ -31,7 +31,7 @@ mkdir -p "$BK_ROOT" || die "cannot create $BK_ROOT"
 exec 9>"$SWAP_DIR/.lock"
 command -v flock >/dev/null && { flock -n 9 || die "another driver or option change is running on this host"; }
 
-# Ask the service's own Python where Cinder lives: PCD Aug moved it from lib/python3.9 to
+# Ask the service's own Python where Cinder lives: PCD 2026.8 moved it from lib/python3.9 to
 # lib/python3.12, and a copy in the old path is silently ignored.
 driver_dir() {
   ( set +u; set -a; . "$VENV/cinder.env"; set +a

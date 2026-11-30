@@ -43,7 +43,7 @@ for v in $NEED; do [ -n "${!v:-}" ] || { echo "missing $v in $1"; exit 2; }; don
 SRC_COMPUTE_SSH=${SRC_COMPUTE_SSH:-}; DST_COMPUTE_SSH=${DST_COMPUTE_SSH:-}; DST_RP_NAME=${DST_RP_NAME:-}
 LOG_SSH=${LOG_SSH:-$CINDER_SSH}                                 # every host serving VOLUME_TYPE
 CINDER_LOG=${CINDER_LOG:-/var/log/pf9/cindervolume-base.log}   # cinder-volume log (PCD path)
-PCD_RELEASE=${PCD_RELEASE:-}   # free-text label for the report, for example "Aug P2"
+PCD_RELEASE=${PCD_RELEASE:-}   # free-text label for the report, for example "2026.8"
 LIVE=${LIVE:-0}                # --two-host: 1 = live migrate to DST instead of a cold migration
 FORCE=${FORCE:-0}              # flip phases: 1 = run even if the option or driver is not what the phase expects
 FLIP_SPARES=${FLIP_SPARES:-3}  # flip create: detached volumes of each kind kept, one per check
@@ -244,7 +244,7 @@ check_fill() { # file path, raw|qcow2 -> "check_rc=<n> reads=<n>/2 pattern_failu
     echo reads=\$(echo \"\$o\" | grep -c '^read 536870912/536870912 bytes')/2 pattern_failures=\$(echo \"\$o\" | grep -c 'Pattern verification failed')" | paste -sd' ' -; }
 fill_ok() { [[ "$1" =~ ^check_rc=(0|-)\ reads=2/2\ pattern_failures=0$ ]]; }
 # Whether Nova's NFS volume code probes the file format on that compute host (Platform9's
-# patch PCD-4550, in Aug releases; not in Dec): yes, no or unknown.
+# Nova file-format check, in PCD 2026.8 releases; not in 2026.12): yes, no or unknown.
 nova_probe() {
   [ -n "$1" ] || { echo unknown; return 0; }
   on "$1" "f=\$(find /opt/pf9 /usr/lib/python3/dist-packages -path '*nova/virt/libvirt/volume/nfs.py' 2>/dev/null | head -1)
@@ -342,7 +342,7 @@ precheck() {
   for h in "$SRC_COMPUTE_SSH" "$(uses_dst && echo "$DST_COMPUTE_SSH")"; do
     [ -n "$h" ] || continue
     [ -n "$(on "$h" "command -v virsh && echo ok" | grep -x ok)" ] || { echo "  $h has no virsh"; bad=1; }
-    o=$(nova_probe "$h"); echo "  nova on $h: file format probe (PCD-4550) $o"; PROBE="${PROBE:+$PROBE; }$o"
+    o=$(nova_probe "$h"); echo "  nova on $h: Platform9's Nova file-format check $o"; PROBE="${PROBE:+$PROBE; }$o"
   done
   [ -n "$SRC_COMPUTE_SSH" ] || echo "  SRC_COMPUTE_SSH not set: the libvirt column reads 'unchecked'"
   if uses_dst && [ "$LIVE" = 1 ] && [ -n "$SRC_COMPUTE_SSH" ] && [ -n "$DST_COMPUTE_SSH" ]; then
@@ -408,7 +408,7 @@ write_matrix() { # title -> $OUT/matrix.md (and the run log)
     echo "- Tintri driver: ${DRV:-unknown}"
     echo "- vmstore_qcow2_volumes on the hosts serving the backend: ${OPTS:-unknown}"
     echo "- New empty volumes must be: $(empty_fmt | grep . || echo 'not checked (driver version or option unknown)')"
-    echo "- Nova file format probe (PCD-4550) on the compute hosts: ${PROBE:-unknown}"
+    echo "- Platform9's Nova file-format check on the compute hosts: ${PROBE:-unknown}"
     [ -n "$CREATE_DRV" ] && echo "- Kept volumes created with: driver $CREATE_DRV, vmstore_qcow2_volumes $CREATE_OPTS"
     [ -n "$LABEL" ] && echo "- Label: $LABEL"
     echo "- Result: $NPASS match, $NFAIL failed or drifted, $NNA n/a"
