@@ -25,11 +25,25 @@
                    is not retried; delete(missing_ok=False) lets a caller
                    check that the object is really gone. Snapshot delete
                    does not retry ERR-API-3107 (snapshot still shared).
+                   [VME-48] The refresh retry works: _execute_strict sends
+                   cinder/host/refresh again, up to refresh_retries
+                   (vmstore_refresh_retry_count) more times, after no
+                   connection, a dropped connection, a 5xx answer (a full
+                   refresh queue is HTTP 500 ERR-API-9926) or HTTP 429.
+                   Other 4xx answers, TLS errors and read timeouts are
+                   raised at once. Before, the first failure was raised.
+                   VmstoreException keeps VMstore's causeDetails
+                   (cause_details) for messages.
                    [VME-49] Transport errors are raised as VmstoreException
                    (CONNECTION_ERROR, CONNECTION_ABORTED, TIMEOUT,
-                   TRANSPORT_ERROR). A request is sent again only when that
-                   is safe: snapshot and clone POSTs never once VMstore may
-                   have them, and no 4xx answer.
+                   TRANSPORT_ERROR), never RESOURCE_NOT_FOUND; error answers
+                   carry http_status. A request is sent again only when it
+                   never reached VMstore (any method), or for GET and
+                   DELETE after a 5xx answer or a dropped connection.
+                   Snapshot and clone POSTs (cinder/snapshot, cinder/clone,
+                   vm) are never sent again once they may have reached
+                   VMstore. No 4xx answer is sent again (a 401 logs in
+                   again and resends once), nor a read timeout.
 """
 
 import hashlib
