@@ -130,6 +130,21 @@ print('PATH %s %s %s %s' % (D.VERSION, owner('revert_to_snapshot'), owner('_reve
 EOF
 }
 
+raw_only_driver() { # yes, no or unknown: whether the installed driver creates every new empty volume
+  # raw whatever vmstore_qcow2_volumes says (VME-37, 3.0.12-rc2 and later: VmstoreNfsDriver defines
+  # its own _do_create_volume; 3.0.12-rc1 reports the same version but still honoured the option)
+  local r
+  r=$(on_in "$CINDER_SSH" "cd / && (set +u; set -a; . $CINDER_VENV/cinder.env; set +a; $CINDER_VENV/bin/python -)" <<'PYEOF' | grep '^RAWONLY' | tail -1
+from cinder import objects
+objects.register_all()
+from cinder.volume.drivers.vmstore.nfs import VmstoreNfsDriver as D
+print('RAWONLY %s' % ('yes' if '_do_create_volume' in vars(D) else 'no'))
+PYEOF
+)
+  r=${r#RAWONLY }
+  case "$r" in yes | no) echo "$r" ;; *) echo unknown ;; esac; }
+opt_on() { case "$(tr '[:upper:]' '[:lower:]' <<<"$1")" in true | 1 | yes | on) return 0 ;; esac; return 1; }
+
 ALL=(V1 V2 V3); RESULTS=(); RC=0
 result() { RESULTS+=("$1 | $2 | $3"); echo "  RESULT $1: $2 ($3)"; [ "$2" = FAIL ] && RC=1; return 0; }
 setup_failed() { # reason: no check can run
@@ -161,7 +176,7 @@ echo "${sec:-$def}"
 EOF
 }
 
-QCOW2_OPT=?
+QCOW2_OPT=?; RAW_ONLY=unknown
 precheck() {
   local bad=0 svc h o q
   echo "### precheck $(ts)"
@@ -185,12 +200,19 @@ precheck() {
   o=$(backend_opt "$CINDER_SSH" vmstore_qcow2_volumes); QCOW2_OPT=${o%% *}
   echo "  [$BACKEND] vmstore_qcow2_volumes = ${o:-not set (driver default False)}"
   QCOW2_OPT=${QCOW2_OPT:-False}
-  # A refused revert and a Cinder error both leave the volume in error: only the log tells them apart.
+  RAW_ONLY=$(raw_only_driver)
+  echo "  installed driver makes every new empty volume raw whatever the option says (3.0.12-rc2 and later): $RAW_ONLY"
+  # A refused revert and a Cinder error both leave the volume in error: only the log tells them apart,
+  # for V2. V2 needs a qcow2 volume file, which only a driver before 3.0.12-rc2 makes, with the option on.
   o=0; for h in $LOG_SSH; do
     if [ -n "$(on "$h" "test -r $CINDER_LOG && echo ok" | grep -x ok)" ]; then o=$((o + 1))
     else echo "  warning: no readable $CINDER_LOG on $h (set CINDER_LOG); its log lines will be missing"; fi
   done
-  [ "$o" -gt 0 ] || { echo "  no readable cinder-volume log on any LOG_SSH host: V2 needs it"; bad=1; }
+  if [ "$o" = 0 ]; then
+    if ! opt_on "$QCOW2_OPT" || [ "$RAW_ONLY" = yes ]; then
+      echo "  warning: no readable cinder-volume log on any LOG_SSH host; V2 cannot run here (no qcow2 volume file) and V1 and V3 do not need it"
+    else echo "  no readable cinder-volume log on any LOG_SSH host: V2 needs it (vmstore_qcow2_volumes = $QCOW2_OPT, raw-only driver: $RAW_ONLY)"; bad=1; fi
+  fi
   # Two volumes, two snapshots and one temporary volume at a time; quota shown when the CLI reports it.
   q=$(cli "openstack quota show --usage -f value -c Resource -c Limit -c 'In Use'" | awk '($1 == "volumes" || $1 == "snapshots") && $2 >= 0 {printf "%s %d free, ", $1, $2 - $3}')
   [ -n "$q" ] && echo "  project quota: ${q%, } (the run needs 3 volumes and 2 snapshots)"
@@ -334,7 +356,12 @@ if [ -z "$V1V" ]; then result V1 SKIP "no raw volume file with a raw or no forma
 elif revert_check V1 "$V1V"; then judge_raw V1 "$V1V"; fi
 
 echo "### V2 $(ts) revert of a qcow2 volume file"
-if [ -z "$V2V" ]; then result V2 SKIP "needs a qcow2 volume file, and new empty volumes on $BACKEND are raw files: $DESC. 3.0.12 creates them raw whatever vmstore_qcow2_volumes says (here $QCOW2_OPT), so this suite cannot make one (expected with 3.0.12)"
+if [ -z "$V2V" ]; then
+  if [ "$RAW_ONLY" = yes ]; then why="the installed driver makes them raw whatever vmstore_qcow2_volumes says (here $QCOW2_OPT), as 3.0.12-rc2 and later do"
+  elif ! opt_on "$QCOW2_OPT"; then why="vmstore_qcow2_volumes = $QCOW2_OPT, and no driver makes qcow2 volumes with it off"
+  elif [ "$RAW_ONLY" = no ]; then why="vmstore_qcow2_volumes = $QCOW2_OPT on $CINDER_SSH, yet the volume is raw (does another host serving $BACKEND set it differently, or run 3.0.12-rc2 or later?)"
+  else why="the installed driver could not be read; 3.0.12-rc2 and later make them raw whatever vmstore_qcow2_volumes says (here $QCOW2_OPT)"; fi
+  result V2 SKIP "needs a qcow2 volume file, and new empty volumes on $BACKEND are raw files: $DESC. $why, so this suite cannot make one"
 elif revert_check V2 "$V2V"; then judge_qcow2 "$V2V"; fi
 
 echo "### V3 $(ts) revert of a raw file recorded qcow2 (volume made from an image)"

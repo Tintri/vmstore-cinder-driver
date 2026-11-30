@@ -269,7 +269,15 @@ if [ -n "$CINDER_SSH" ] && [ "$WANT" != unknown ] && [ "$E2F" != "$WANT" ]; then
   fi
 fi
 # Why E2 and E3 cannot run on this backend (they need a qcow2 volume), for their SKIP line.
-qcow2_skip() { echo "needs a qcow2 volume, and new empty volumes on $BACKEND are $1 files: 3.0.12 creates them raw whatever vmstore_qcow2_volumes says (here $QCOW2_OPT), so this suite cannot make one (expected with 3.0.12)"; }
+qcow2_skip() { # format of the new empty volume -> SKIP reason; the driver version alone cannot tell
+  # 3.0.12-rc1 (honoured the option) from rc2 and later (ignore it), both report 3.0.12
+  local why
+  case "$QCOW2_OPT" in
+    True | true | TRUE | 1 | yes) why="vmstore_qcow2_volumes = $QCOW2_OPT on $CINDER_SSH, yet the volume is $1: driver ${DRV:-unknown} ignores the option, as 3.0.12-rc2 and later do, or another host serving $BACKEND is set differently" ;;
+    "?") why="vmstore_qcow2_volumes was not read; 3.0.12-rc2 and later make them raw whatever it says" ;;
+    *) why="vmstore_qcow2_volumes = $QCOW2_OPT, and no driver makes qcow2 volumes with it off" ;;
+  esac
+  echo "needs a qcow2 volume, and new empty volumes on $BACKEND are $1 files ($why), so this suite cannot make one"; }
 
 if [ -n "$CINDER_SSH" ]; then
   echo "### $(ts) write pattern 0x5a ($PAT at offset 0) into $PREFIX-e1-raw and $PREFIX-e2-empty (test volumes, before attach)"
