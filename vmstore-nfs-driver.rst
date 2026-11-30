@@ -100,7 +100,7 @@ Configuration Parameters
      - Int
      - ``5``
      - no
-     - Number of extra attempts for a VMstore REST request (minimum 0). A request that cannot have reached VMstore (the connection failed) is sent again. GET and DELETE requests are also sent again after a 5xx answer; a request that creates a snapshot or a remote clone is not sent again once it may have reached VMstore. A 4xx answer or a read timeout is not retried. The hypervisor refresh has its own budget, ``vmstore_refresh_retry_count``.
+     - Number of extra attempts for a VMstore REST request, with exponential backoff (``vmstore_rest_backoff_factor``); minimum 0. A request that did not reach VMstore (connection refused, host name not resolved, or connect timeout) is sent again, whatever its method. GET and DELETE requests are also sent again after a 5xx answer or a dropped connection. A request that creates a snapshot or a clone (local or remote) is never sent again once it may have reached VMstore. Never sent again: 4xx answers (after a 401 the driver logs in again and sends the request once more), read timeouts and TLS errors. Driver setup also uses this count. The hypervisor refresh has its own budget, ``vmstore_refresh_retry_count``.
    * - ``vmstore_refresh_retry_count``
      - Int
      - ``1``
