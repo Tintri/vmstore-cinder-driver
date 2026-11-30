@@ -42,6 +42,7 @@ from cinder.volume.drivers import nfs
 from cinder.volume.drivers.vmstore import api
 from cinder.volume.drivers.vmstore import options
 from cinder.volume.drivers.vmstore import utils
+from cinder.volume import volume_types
 from cinder.volume import volume_utils
 
 LOG = logging.getLogger(__name__)
@@ -284,9 +285,14 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         first attach); _reconcile_size_before_attach grows it under the
         volume lock before the new consumer opens it.
 
+        A volume file handled as qcow2 is refused while the volume is
+        backing-up (VME-49): see _refuse_backup_of_non_raw.
+
         :param volume: volume reference
         :param connector: connector reference
         :returns: dictionary of connection information
+        :raises InvalidVolume: the file is neither raw nor qcow2, or a
+                               backup would copy a non-raw file
         """
         LOG.info('Initialize volume connection for volume %(vol)s with '
                  'connector %(conn)s', {'vol': volume.name, 'conn': connector})
@@ -303,6 +309,7 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         if file_format not in ['raw', 'qcow2']:
             msg = _('nfs volume must be a valid raw or qcow2 image.')
             raise exception.InvalidVolume(reason=msg)
+        self._refuse_backup_of_non_raw(volume, file_format)
 
         if (self._volume_file_size(path_to_vol, file_format, info)
                 < volume.size * units.Gi):
@@ -327,6 +334,44 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         }
         LOG.debug('conn_info: %s', info)
         return info
+
+    @staticmethod
+    def _refuse_backup_of_non_raw(volume, file_format: str) -> None:
+        """Refuse to attach a non-raw volume file for a backup (VME-49).
+
+        Cinder's backup service attaches the volume, or for an in-use
+        volume or a snapshot a temporary volume cloned from it, with
+        initialize_connection while its status is backing-up, and backs up
+        the bytes of the file. A qcow2 file is backed up as its qcow2
+        container, and a restore writes that container into a volume
+        recorded raw, which the guest cannot use.
+
+        This is the first driver call of a backup whose error reaches the
+        backup service. get_backup_device is a cast: an error there would
+        leave the backup creating and the volume backing-up. An error here
+        makes Cinder set the backup to error with this reason, put the
+        volume back in its previous status and delete any temporary volume.
+
+        Nova never attaches a volume while it is backing-up, and the format
+        is the attach rule's (_volume_file_format): encrypted volumes and
+        raw volumes whose guest wrote a qcow2 header are raw.
+
+        :param volume: the volume being attached
+        :param file_format: the format the file is handled as
+        :raises InvalidVolume: a backup of a non-raw file
+        """
+        if (volume.get('status') != fields.VolumeStatus.BACKING_UP
+                or file_format == 'raw'):
+            return
+        msg = (_('Cannot back up volume %(vol)s: its file is %(fmt)s. A '
+                 'backup copies the file as it is, and a restore would '
+                 'record the copy as raw, so the restored volume could not '
+                 'be used. Only raw volume files can be backed up; convert '
+                 'the volume to raw first, for example by uploading it to '
+                 'an image and creating a new volume from that image.') %
+               {'vol': volume.id, 'fmt': file_format})
+        LOG.error(msg)
+        raise exception.InvalidVolume(reason=msg)
 
     def _get_volume_lock_key(self, volume_id):
         """Generate volume-specific lock key.
@@ -883,14 +928,17 @@ class VmstoreNfsDriver(nfs.NfsDriver):
           copied; Cinder only moves the volume to the other host. This is a
           move between cinder-volume hosts serving one backend.
         - Another share or array: a qcow2 file is refused, because the
-          generic copy would cut it. A raw file is left to the generic copy
-          only if the destination reports creating raw volumes
-          (vmstore_qcow2_volumes false); otherwise it is refused, because
-          the destination would record qcow2 for raw data.
+          generic copy would cut it. A raw file goes to the generic copy,
+          which before_volume_copy guards. A VMstore destination must also
+          report creating raw volumes (vmstore_qcow2_volumes false), or it
+          is refused, because it would record qcow2 for raw data. Other
+          backends (Ceph, LVM) never report that capability and are not
+          asked for it (VME-49).
 
         Refusing ends the migration in error without any copy: Cinder does
-        not fall back to the generic copy when this raises. An administrator
-        can still force it with --force-host-copy, which bypasses drivers.
+        not fall back to the generic copy when this raises. --force-host-copy
+        skips this method, but before_volume_copy still refuses a qcow2
+        file.
 
         :param context: request context
         :param volume: volume to move
@@ -915,6 +963,11 @@ class VmstoreNfsDriver(nfs.NfsDriver):
                        "Move it to a host serving the same VMstore share, "
                        "or convert it to raw first.") % {
                 'vol': volume.id, 'fmt': file_format}
+        elif caps.get('vendor_name') != self.vendor_name:
+            LOG.info("Volume %(vol)s is raw and %(host)s is not a VMstore "
+                     "backend; using Cinder's generic migration.",
+                     {'vol': volume.id, 'host': host['host']})
+            return False, None
         elif caps.get('vmstore_qcow2_volumes') is not False:
             reason = _('destination %(host)s does not report creating raw '
                        'volumes (vmstore_qcow2_volumes false, driver 3.0.12 '
@@ -1018,6 +1071,66 @@ class VmstoreNfsDriver(nfs.NfsDriver):
             LOG.error('Refusing to migrate: %s', reason)
             raise exception.VolumeMigrationFailed(reason=reason)
         return self._volume_file_format(volume, info.file_format)
+
+    def before_volume_copy(self, context, src_vol, dest_vol, remote=None):
+        """Refuse a generic copy of a volume that would lose data (VME-49).
+
+        Cinder's generic migration calls this on the source host before it
+        byte-copies the volume into a temporary volume the destination
+        created. That copy runs for a migration migrate_volume left to
+        Cinder, and for --force-host-copy or a retype that changes
+        encryption, which both skip migrate_volume. It copies volume.size
+        bytes into a volume recorded raw, so:
+
+        - a source file handled as qcow2 (_format_for_copy) is refused: it
+          would be cut at the volume size and presented raw;
+        - a change of encryption is refused: Cinder then attaches both
+          volumes through os-brick's LUKS encryptor, which replaces the NFS
+          volume file with a symbolic link to its dm-crypt device, so the
+          data never reaches the file.
+
+        With the same encryption on both sides Cinder attaches no encryptor
+        (_copy_volume_data checks volume_types_encryption_changed) and the
+        destination gets the source's key: an encrypted volume is copied as
+        the bytes of its raw LUKS file, which keeps the data. That copy, and
+        the copy of an unencrypted raw file, are left to Cinder.
+
+        A refusal fails the migration before any data is copied: Cinder
+        deletes the temporary volume, keeps the source volume where it was
+        and sets its migration status to error.
+
+        :param context: request context of the migration
+        :param src_vol: the volume being migrated, on this backend
+        :param dest_vol: the temporary volume on the destination
+        :param remote: which of the two volumes are on another host
+        :raises VolumeMigrationFailed: the copy would lose data
+        """
+        src_encrypted = src_vol.encryption_key_id is not None
+        dest_encrypted = dest_vol.encryption_key_id is not None
+        if (src_encrypted != dest_encrypted
+                or volume_types.volume_types_encryption_changed(
+                    context, src_vol.volume_type_id,
+                    dest_vol.volume_type_id)):
+            reason = _('the copy of volume %(src)s to %(dest)s changes its '
+                       'encryption, so Cinder would copy it through '
+                       'dm-crypt, which replaces an NFS volume file with a '
+                       'link to the device: the data would be lost. Create '
+                       'a volume of the new type and copy the data from an '
+                       'instance instead.') % {
+                'src': src_vol.id, 'dest': dest_vol.id}
+        else:
+            file_format = self._format_for_copy(src_vol)
+            if file_format == 'raw':
+                return
+            reason = _("volume %(src)s is a %(fmt)s file, which Cinder's "
+                       "generic copy would cut at the volume size and "
+                       "present as raw. Convert it to raw first, for "
+                       "example by uploading it to an image and creating a "
+                       "new volume from that image.") % {
+                'src': src_vol.id, 'fmt': file_format}
+        LOG.error('Refusing to copy volume %(src)s to %(dest)s: %(reason)s',
+                  {'src': src_vol.id, 'dest': dest_vol.id, 'reason': reason})
+        raise exception.VolumeMigrationFailed(reason=reason)
 
     def _update_volume_stats(self) -> None:
         LOG.info('VmstoreNfsDriver _update_volume_stats')
@@ -1148,11 +1261,19 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         self._set_volume_format(volume, 'raw')
 
     def delete_volume(self, volume):
-        """Deletes a logical volume."""
+        """Deletes a logical volume.
+
+        Refused with VolumeIsBusy while Cinder still has snapshots of the
+        volume (VME-49): see _refuse_delete_with_snapshots.
+
+        :param volume: volume reference
+        :raises VolumeIsBusy: Cinder still has snapshots of the volume
+        """
 
         LOG.info('Deleting volume %s', volume.name_id)
         LOG.debug('Deleting volume %(vol)s, provider_location: %(loc)s',
                   {'vol': volume.name_id, 'loc': volume.provider_location})
+        self._refuse_delete_with_snapshots(volume)
 
         if not volume.provider_location:
             LOG.warning('Volume %s does not have provider_location '
@@ -1174,6 +1295,42 @@ class VmstoreNfsDriver(nfs.NfsDriver):
 
         volume_path = base_volume_path
         self._delete(volume_path)
+
+    @staticmethod
+    def _refuse_delete_with_snapshots(volume) -> None:
+        """Raise VolumeIsBusy while Cinder still has snapshots of a volume.
+
+        A cascade delete (volume delete --cascade) calls delete_snapshot for
+        each snapshot of the volume, then delete_volume whatever happened.
+        A snapshot VMstore refuses to delete because volumes created from it
+        still exist raises SnapshotIsBusy, and Cinder sets it back to
+        available. Deleting the volume then left that snapshot available
+        with no volume: it could be neither used nor deleted. VolumeIsBusy
+        makes Cinder set the volume back to available instead, with nothing
+        deleted on VMstore or the share.
+
+        No other delete reaches the driver with snapshots: the API refuses
+        to delete a volume that has any unless the delete is a cascade, and
+        the volumes Cinder creates and deletes itself (migration, backup
+        and generic revert temporary volumes) never have snapshots. Unmanage
+        does not call delete_volume. The snapshots are read with an admin
+        context, as the manager does.
+
+        :param volume: the volume to be deleted
+        :raises VolumeIsBusy: Cinder still has snapshots of the volume
+        """
+        snapshots = objects.SnapshotList.get_all_for_volume(
+            context.get_admin_context(), volume.id)
+        if not snapshots:
+            return
+        msg = (_('Volume %(vol)s is not deleted: Cinder still has its '
+                 'snapshots %(snaps)s. VMstore refuses to delete a snapshot '
+                 'while volumes created from it exist; delete those '
+                 'volumes, then the snapshots, then this volume.') %
+               {'vol': volume.id,
+                'snaps': ', '.join(snapshot.id for snapshot in snapshots)})
+        LOG.warning(msg)
+        raise exception.VolumeIsBusy(message=msg, volume_name=volume.name)
 
     def _delete_volume_snapshots(self, volume):
         """Delete all VMstore snapshots associated with the volume.
@@ -1340,11 +1497,77 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         """Deletes a snapshot.
 
         Uses snapshot-level lock to allow concurrent deletion of different snapshots.
+        A delete VMstore refuses as busy names any leftover clone directory
+        of the snapshot on the share (VME-49, _busy_with_leftover_clone_dirs).
 
         :param snapshot: snapshot reference
         """
         lock_key = self._get_snapshot_lock_key(snapshot.id)
-        return self._delete_snapshot_locked(snapshot, lock_key)
+        try:
+            return self._delete_snapshot_locked(snapshot, lock_key)
+        except exception.SnapshotIsBusy as busy:
+            leftovers = self._leftover_clone_dirs(snapshot['name'])
+            if not leftovers:
+                raise
+            raise self._busy_with_leftover_clone_dirs(
+                snapshot['name'], busy, leftovers) from busy
+
+    def _leftover_clone_dirs(self, snapshot_name: str) -> List[str]:
+        """Return the leftover temporary clone directories of a snapshot.
+
+        A volume create from a snapshot has VMstore clone it into
+        <share>/<snapshot name>-vol-<volume id>/, then moves the file out
+        and removes the directory. Drivers before 3.0.12 left the directory
+        when the create failed (VMTS-225); this one leaves it only when
+        removing it fails, and logs an error. VMstore counts it as a clone of
+        the snapshot and refuses every delete of the snapshot
+        (ERR-API-3107) until it is removed. The directories are only
+        reported, never removed here: the driver cannot tell whether
+        anything still uses the file in one.
+
+        :param snapshot_name: the Cinder snapshot name
+        :returns: local paths of the directories, sorted; empty when there
+                  are none or the share cannot be listed
+        """
+        prefix = '%s-vol-' % snapshot_name
+        try:
+            mount_dir = self._get_mount_point_for_share(
+                self._get_share_path())
+            with os.scandir(mount_dir) as entries:
+                return sorted(entry.path for entry in entries
+                              if entry.name.startswith(prefix)
+                              and entry.is_dir(follow_symlinks=False))
+        except Exception as error:
+            LOG.debug('Could not look for leftover clone directories of '
+                      'snapshot %(snap)s: %(err)s',
+                      {'snap': snapshot_name, 'err': error})
+            return []
+
+    @staticmethod
+    def _busy_with_leftover_clone_dirs(snapshot_name, busy, leftovers):
+        """SnapshotIsBusy that adds the leftover clone directories to busy.
+
+        :param snapshot_name: the Cinder snapshot name
+        :param busy: the SnapshotIsBusy the delete raised
+        :param leftovers: paths from _leftover_clone_dirs
+        :returns: a SnapshotIsBusy with busy's message and the directories
+        """
+        if len(leftovers) == 1:
+            hint = _('A leftover clone directory %s from an earlier failed '
+                     'volume create still uses this snapshot; remove it '
+                     'once no volume uses it.') % leftovers[0]
+        else:
+            hint = _('Leftover clone directories %s from earlier failed '
+                     'volume creates still use this snapshot; remove them '
+                     'once no volume uses them.') % ', '.join(leftovers)
+        message = str(busy).rstrip()
+        if not message.endswith('.'):
+            message += '.'
+        message = '%s %s' % (message, hint)
+        LOG.warning('Snapshot %(snap)s: %(hint)s',
+                    {'snap': snapshot_name, 'hint': hint})
+        return exception.SnapshotIsBusy(message=message,
+                                        snapshot_name=snapshot_name)
 
     @coordination.synchronized('{lock_key}')
     def _delete_snapshot_locked(self, snapshot, lock_key):
