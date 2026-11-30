@@ -2629,7 +2629,9 @@ class VmstoreNfsDriverTempCloneCleanupTestCase(_ExtendTestBase):
                               'src-share', source_proxy, 'lock')
         self.assertEqual([], os.listdir(src_mnt))
 
-    def _replicate(self, wait_side_effect=None, create_file=True):
+    def _replicate(self, wait_side_effect=None, create_file=True,
+                   task_answers=None):
+        """Remote clone; task_answers runs the real task wait on them."""
         clone_dir = os.path.join(self.mnt, 'clone-dst-vol-new')
 
         def task(payload):
@@ -2639,10 +2641,17 @@ class VmstoreNfsDriverTempCloneCleanupTestCase(_ExtendTestBase):
             return {'uuid': {'uuid': 'task-1'}}
         source_proxy = mock.Mock()
         source_proxy.virtual_machines.create.side_effect = task
+        source_proxy.tasks.getTaskById.side_effect = task_answers
         self.configuration.vmstore_task_timeout = 10
         self.configuration.vmstore_task_poll_interval = 1
-        with mock.patch.object(vmstore_nfs.utils, 'wait_for_task_completion',
-                               side_effect=wait_side_effect):
+        if task_answers is None:
+            wait = mock.patch.object(vmstore_nfs.utils,
+                                     'wait_for_task_completion',
+                                     side_effect=wait_side_effect)
+        else:
+            wait = mock.patch.object(vmstore_nfs.utils, 'time',
+                                     **{'monotonic.return_value': 0.0})
+        with wait:
             self.driver._replicate_and_clone_volume(
                 self.volume, self.snapshot, mock.Mock(nas_host='10.0.0.2'),
                 source_proxy, [{'id': 'repl-1'}], 'lock')
@@ -2670,6 +2679,163 @@ class VmstoreNfsDriverTempCloneCleanupTestCase(_ExtendTestBase):
             c[0][1].get('dir', '').endswith('clone-dst-vol-new')
             for c in mock_log.error.call_args_list
             if len(c[0]) > 1 and isinstance(c[0][1], dict)))
+
+    def test_replication_task_success_moves_file(self):
+        clone_dir = self._replicate(task_answers=[
+            {'state': 'RUNNING', 'jobDone': False},
+            {'state': 'SUCCESS', 'jobDone': True}])
+
+        self.assertFalse(os.path.exists(clone_dir))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.mnt, 'volume-vol-new')))
+
+    def test_replication_task_failed_raises_and_keeps_dir(self):
+        """A failed task is not a success, even with a file in place (VME-48).
+
+        The file the array left is not moved into the volume, and the
+        directory is left with the ERROR asking to remove it.
+        """
+        failed = {'state': 'FAILED', 'jobDone': True,
+                  'progressDescription': 'Remote clone operation has failed.'}
+        with mock.patch.object(vmstore_nfs, 'LOG') as mock_log:
+            error = self.assertRaises(api.VmstoreException, self._replicate,
+                                      task_answers=[failed])
+
+        self.assertEqual('TaskFailed', error.code)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.mnt, 'volume-vol-new')))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.mnt, 'clone-dst-vol-new', 'volume-src')))
+        self.assertTrue(any(
+            c[0][1].get('dir', '').endswith('clone-dst-vol-new')
+            for c in mock_log.error.call_args_list
+            if len(c[0]) > 1 and isinstance(c[0][1], dict)))
+
+    def test_replication_task_unreadable_raises_and_keeps_dir(self):
+        error = self.assertRaises(api.VmstoreException, self._replicate,
+                                  task_answers=[None])
+
+        self.assertEqual('TaskUnreadable', error.code)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.mnt, 'volume-vol-new')))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.mnt, 'clone-dst-vol-new')))
+
+
+class VmstoreNfsDriverFromSnapshotProviderIdTestCase(_ExtendTestBase):
+    """Same-backend create from snapshot clones provider_id (VME-48).
+
+    3.0.12 records the VMstore snapshot UUID in provider_id at create;
+    snapshots from older drivers have none and are found by name.
+    """
+
+    def setUp(self):
+        super(VmstoreNfsDriverFromSnapshotProviderIdTestCase, self).setUp()
+        self.mnt = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.mnt, ignore_errors=True)
+        self.driver.nas_path = '/tintri/test_share'
+        self._patch_driver('_get_mount_point_for_share', return_value=self.mnt)
+        self._patch_driver('_get_share_path',
+                           return_value='192.168.1.1:/tintri/test_share')
+        self.mock_wait = self._patch_driver('_wait_for_snapshot',
+                                            return_value='by-name-uuid')
+        self.volume = _FakeVolume(id='vol-new', name='volume-vol-new',
+                                  name_id='vol-new', size=10)
+        self.temp_dir = os.path.join(self.mnt, 'snapshot-1-vol-vol-new')
+
+    @staticmethod
+    def _snapshot(provider_id):
+        snapshot = mock.MagicMock()
+        snapshot.provider_id = provider_id
+        snapshot.__getitem__.side_effect = {
+            'name': 'snapshot-1', 'volume_name': 'volume-src'}.__getitem__
+        return snapshot
+
+    def _clone_creates_dir(self, *args, **kwargs):
+        os.mkdir(self.temp_dir)
+        open(os.path.join(self.temp_dir, 'volume-src'), 'w').close()
+
+    def _from_snapshot(self, provider_id):
+        self.driver._create_volume_from_snapshot_same_backend(
+            self.volume, self._snapshot(provider_id), 'lock')
+
+    def _assert_cloned(self, snap_uuid):
+        """The clone request is the one sent before 3.0.12."""
+        self.driver.vmstore.clones.create.assert_called_once_with({
+            'typeId': ('com.tintri.api.rest.v310.dto.domain.'
+                       'beans.cinder.CinderCloneSpec'),
+            'tintriSnapshotUuid': snap_uuid,
+            'destinationPaths': 'test_share/snapshot-1-vol-vol-new',
+        })
+        self.assertEqual(['volume-vol-new'], os.listdir(self.mnt))
+
+    def test_provider_id_cloned_without_polling(self):
+        self.driver.vmstore.clones.create.side_effect = self._clone_creates_dir
+
+        self._from_snapshot('array-uuid-9')
+
+        self.mock_wait.assert_not_called()
+        self.driver.vmstore.snapshots.list.assert_not_called()
+        self._assert_cloned('array-uuid-9')
+
+    def test_no_provider_id_polls_by_name_as_before(self):
+        """Snapshots created by drivers before 3.0.12."""
+        for provider_id in (None, ''):
+            self.driver.vmstore.clones.create.reset_mock()
+            self.driver.vmstore.clones.create.side_effect = (
+                self._clone_creates_dir)
+            self.mock_wait.reset_mock()
+            for name in os.listdir(self.mnt):
+                os.remove(os.path.join(self.mnt, name))
+
+            self._from_snapshot(provider_id)
+
+            self.mock_wait.assert_called_once_with('snapshot-1')
+            self._assert_cloned('by-name-uuid')
+
+    def test_no_provider_id_not_found_by_name_raises_not_found(self):
+        self.mock_wait.return_value = None
+
+        error = self.assertRaises(api.VmstoreException,
+                                  self._from_snapshot, None)
+
+        self.assertEqual('NotFound', error.code)
+        self.driver.vmstore.clones.create.assert_not_called()
+
+    def test_stale_provider_id_raises_naming_it_without_name_lookup(self):
+        """The VMstore snapshot was deleted out of band.
+
+        VMstore answers with its generic clone error. The driver does not
+        look for another snapshot by name: it would not be the one recorded
+        at create, and the poll would only delay the same failure.
+        """
+        def clone_fails(*args, **kwargs):
+            os.mkdir(self.temp_dir)
+            raise api.VmstoreException(
+                code='ERR-API-3206', message='Clone from snapshot failed 2')
+        self.driver.vmstore.clones.create.side_effect = clone_fails
+
+        error = self.assertRaises(api.VmstoreException,
+                                  self._from_snapshot, 'gone-uuid')
+
+        self.assertEqual('ERR-API-3206', error.code)
+        for text in ('gone-uuid', 'snapshot-1', 'provider_id',
+                     'Clone from snapshot failed 2'):
+            self.assertIn(text, str(error))
+        self.mock_wait.assert_not_called()
+        self.driver.vmstore.snapshots.list.assert_not_called()
+        self.driver.vmstore.clones.create.assert_called_once()
+        self.assertEqual([], os.listdir(self.mnt))
+
+    def test_no_provider_id_clone_failure_raised_unchanged(self):
+        error_in = api.VmstoreException(code='ERR-API-3206',
+                                        message='Clone from snapshot failed 2')
+        self.driver.vmstore.clones.create.side_effect = error_in
+
+        error = self.assertRaises(api.VmstoreException,
+                                  self._from_snapshot, None)
+
+        self.assertIs(error_in, error)
 
 
 class VmstoreNfsDriverInheritFormatTestCase(_ExtendTestBase):
