@@ -19,6 +19,8 @@ import shutil
 import tempfile
 from unittest import mock
 
+from castellan.common import exception as castellan_exception
+from castellan import key_manager
 from oslo_concurrency import processutils
 from oslo_utils import fixture as utils_fixture
 from oslo_utils import units
@@ -2036,7 +2038,8 @@ class VmstoreNfsDriverCopyImageFormatTestCase(_ExtendTestBase):
 
     @mock.patch.object(vmstore_nfs.nfs.NfsDriver, 'copy_image_to_volume')
     def test_copy_image_records_raw(self, mock_parent_copy):
-        volume = mock.MagicMock(id='vol-1', admin_metadata={'format': 'qcow2'})
+        volume = mock.MagicMock(id='vol-1', admin_metadata={'format': 'qcow2'},
+                                encryption_key_id=None)
 
         self.driver.copy_image_to_volume(mock.sentinel.ctxt, volume,
                                          mock.sentinel.image_service,
@@ -2063,6 +2066,392 @@ class VmstoreNfsDriverCopyImageFormatTestCase(_ExtendTestBase):
                     self._volume()))
         self.assertTrue(get.call_args[0][0].is_admin)
         self.assertEqual('vol-1', get.call_args[0][1])
+
+
+# What "qemu-img create -f luks -o help" prints (QEMU 6.2 and 8.2).
+_QEMU_IMG_LUKS_HELP = (
+    'Supported luks options:\n'
+    '  cipher-alg=<str>       - Name of encryption cipher algorithm\n'
+    '  cipher-mode=<str>      - Name of encryption cipher mode\n'
+    '  hash-alg=<str>         - Name of encryption hash algorithm\n'
+    '  iter-time=<num>        - Time to spend in PBKDF in milliseconds\n'
+    '  ivgen-alg=<str>        - Name of IV generator algorithm\n'
+    '  ivgen-hash-alg=<str>   - Name of IV generator hash algorithm\n'
+    '  key-secret=<str>       - ID of the secret that provides the keyslot '
+    'passphrase\n'
+    '  size=<size>            - Virtual disk size\n')
+
+
+class VmstoreNfsDriverEncryptedImageTestCase(_ExtendTestBase):
+    """An encrypted volume from an image is a raw LUKS file (VME-49).
+
+    Cinder's generic copy attaches the volume through os-brick's LUKS
+    encryptor, which replaces an NFS volume file with a symlink to the
+    dm-crypt device (ln --symbolic --force), so the image is lost. The
+    driver writes the volume file with qemu-img instead, encrypted with the
+    volume's key, and grows it to the volume size.
+    """
+
+    KEY = b'\x00\x01\xfe\xff' * 8
+    PASSPHRASE = '0001feff' * 8
+    ENCRYPTION = {'provider': 'luks', 'cipher': 'aes-xts-plain64',
+                  'key_size': 256, 'encryption_key_id': 'key-1',
+                  'control_location': 'front-end'}
+    # qemu-img convert -O luks of a 112 MiB image with that cipher: 2068480
+    # bytes of LUKS header, then the image (QEMU 6.2 and 8.2).
+    IMAGE = 112 * units.Mi
+    LUKS_FILE = IMAGE + 2068480
+
+    def setUp(self):
+        super().setUp()
+        self.tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp_dir)
+        self.flags(image_conversion_dir=self.tmp_dir)
+        self.configuration.volume_dd_blocksize = '1M'
+        self._patch_driver('local_path', return_value=self.path)
+        self.mock_check_provider = self._patch(
+            vmstore_nfs.volume_utils, 'check_encryption_provider',
+            return_value=dict(self.ENCRYPTION))
+        self.mock_key_get = self._patch(key_manager, 'API').return_value.get
+        self.mock_key_get.return_value.get_encoded.return_value = self.KEY
+        self.mock_fetch = self._patch(vmstore_nfs.image_utils, 'fetch_to_raw')
+        # qemu-img info of the raw image fetched; convert_image checks it.
+        self._patch(vmstore_nfs.image_utils, 'qemu_img_info',
+                    return_value=mock.Mock(file_format='raw',
+                                           virtual_size=self.IMAGE,
+                                           backing_file=None))
+        # Commands run by Cinder's image_utils (qemu-img convert).
+        self.commands = []
+        self.convert_error = None
+        self._patch(vmstore_nfs.image_utils.utils, 'execute',
+                    side_effect=self._image_utils_execute)
+        # Commands run by the driver (the qemu-img probe, truncate).
+        self.luks_help = _QEMU_IMG_LUKS_HELP
+        self.driver._execute.side_effect = self._driver_execute
+        self.file_size = self.LUKS_FILE
+        self.mock_raw_file_size.side_effect = lambda path: self.file_size
+        self.mock_rw = self._patch_driver('_set_rw_permissions')
+        # Cinder's generic copy: attach, then os-brick's LUKS encryptor.
+        self.mock_attach = self._patch_driver(
+            '_attach_volume',
+            side_effect=lambda ctxt, vol, props: (
+                {'device': {'path': '/dev/fake'}}, vol))
+        self._patch_driver('_detach_volume')
+        self.mock_attach_encryptor = self._patch(
+            vmstore_nfs.volume_utils, 'brick_attach_volume_encryptor')
+        self._patch(vmstore_nfs.volume_utils, 'brick_detach_volume_encryptor')
+        self._patch(vmstore_nfs.volume_utils, 'brick_get_connector_properties')
+        self.driver.db = mock.Mock()
+
+    def _image_utils_execute(self, *cmd, **kwargs):
+        self.commands.append(cmd)
+        if cmd[:2] == ('qemu-img', 'convert'):
+            secret = [arg for arg in cmd if arg.startswith('secret,')]
+            if secret:
+                self.key_path = secret[0].split('file=')[1]
+                with open(self.key_path) as key_file:
+                    self.key_written = key_file.read()
+                self.key_mode = os.stat(self.key_path).st_mode & 0o777
+            if self.convert_error:
+                raise self.convert_error
+            self.convert_kwargs = kwargs
+        return '', ''
+
+    def _driver_execute(self, *cmd, **kwargs):
+        self.commands.append(cmd)
+        if cmd[:2] == ('qemu-img', 'create'):
+            if isinstance(self.luks_help, Exception):
+                raise self.luks_help
+            return self.luks_help, ''
+        if cmd[0] == 'truncate':
+            self.file_size = int(cmd[2][:-1]) * units.Gi
+        return '', ''
+
+    def _encrypted(self, size=10):
+        volume = mock.MagicMock(id='vol-1', size=size, encryption_key_id='key-1',
+                                admin_metadata={}, volume_attachment=[])
+        volume.name = 'volume-1'
+        return volume
+
+    def _copy(self, volume, **kwargs):
+        self.driver.copy_image_to_encrypted_volume(
+            mock.sentinel.ctxt, volume, mock.sentinel.image_service,
+            'image-1', **kwargs)
+
+    def _assert_no_device(self):
+        """Nothing attached, no os-brick encryptor, no symlink."""
+        self.mock_attach.assert_not_called()
+        self.mock_attach_encryptor.assert_not_called()
+        self.assertNotIn('ln', [cmd[0] for cmd in self.commands])
+
+    def _assert_volume_untouched(self, volume):
+        """No qemu-img write, no resize, no format record."""
+        self.assertEqual([], [cmd for cmd in self.commands
+                              if cmd[:2] == ('qemu-img', 'convert')
+                              or cmd[0] == 'truncate'])
+        volume.save.assert_not_called()
+        self.assertEqual('key-1', volume.encryption_key_id)
+
+    def test_writes_raw_luks_file_without_attaching(self):
+        volume = self._encrypted()
+
+        self._copy(volume)
+
+        self._assert_no_device()
+        image_path = self.mock_fetch.call_args[0][3]
+        self.assertEqual(self.tmp_dir, os.path.dirname(image_path))
+        self.mock_fetch.assert_called_once_with(
+            mock.sentinel.ctxt, mock.sentinel.image_service, 'image-1',
+            image_path, '1M', size=10, run_as_root=True, disable_sparse=False)
+        # The volume file is written as LUKS with the volume type's cipher.
+        self.assertEqual(
+            [('qemu-img', 'convert', '-O', 'luks', '-f', 'raw',
+              '-o', 'cipher-alg=aes-256,cipher-mode=xts,ivgen-alg=plain64',
+              '--object',
+              'secret,id=luks_sec,format=raw,file=%s' % self.key_path,
+              '-o', 'key-secret=luks_sec', image_path, self.path)],
+            [cmd for cmd in self.commands if cmd[:2] == ('qemu-img',
+                                                         'convert')])
+        self.assertTrue(self.convert_kwargs['run_as_root'])
+        self.mock_check_provider.assert_called_once_with(
+            volume, mock.sentinel.ctxt)
+        # The passphrase is the hex string of the volume's key, as Nova
+        # derives it, in a file only its owner can read.
+        self.mock_key_get.assert_called_once_with(mock.sentinel.ctxt, 'key-1')
+        self.assertEqual(self.PASSPHRASE, self.key_written)
+        self.assertEqual(0o600, self.key_mode)
+        self.assertEqual(self.tmp_dir, os.path.dirname(self.key_path))
+        # Grown by file length to exactly the volume size.
+        self.driver._execute.assert_any_call(
+            'truncate', '-s', '10G', self.path, run_as_root=True)
+        self.assertEqual(10 * units.Gi, self.file_size)
+        self.mock_rw.assert_called_once_with(self.path)
+        # Recorded raw, as admin; the key stays.
+        self.assertEqual({'format': 'raw'}, volume.admin_metadata)
+        volume.obj_as_admin.assert_called_once_with()
+        volume.save.assert_called_once_with()
+        self.assertEqual('key-1', volume.encryption_key_id)
+        # The fetched image and the passphrase file are gone.
+        self.assertEqual([], os.listdir(self.tmp_dir))
+
+    def test_probe_before_key_and_download(self):
+        """The order: provider, qemu-img probe, key, then the download."""
+        volume = self._encrypted()
+        calls = mock.Mock()
+        calls.attach_mock(self.mock_check_provider, 'provider')
+        calls.attach_mock(self.driver._execute, 'execute')
+        calls.attach_mock(self.mock_key_get, 'key')
+        calls.attach_mock(self.mock_fetch, 'fetch')
+
+        self._copy(volume)
+
+        order = [call for call in calls.mock_calls
+                 if call[0] in ('provider', 'execute', 'key', 'fetch')]
+        self.assertEqual(['provider', 'execute', 'key', 'fetch'],
+                         [call[0] for call in order[:4]])
+        self.assertEqual(mock.call.execute('qemu-img', 'create', '-f', 'luks',
+                                           '-o', 'help'),
+                         order[1])
+
+    def test_disable_sparse_writes_every_block(self):
+        self._copy(self._encrypted(), disable_sparse=True)
+
+        self.assertTrue(self.mock_fetch.call_args[1]['disable_sparse'])
+        convert = [cmd for cmd in self.commands
+                   if cmd[:2] == ('qemu-img', 'convert')][0]
+        self.assertEqual(('-S', '0'), convert[4:6])
+
+    def test_file_already_volume_size_not_resized(self):
+        """An image that fills the volume exactly with its header."""
+        self.file_size = 10 * units.Gi
+        volume = self._encrypted()
+
+        self._copy(volume)
+
+        self.assertNotIn('truncate', [cmd[0] for cmd in self.commands])
+        self.assertEqual('raw', volume.admin_metadata['format'])
+
+    def test_image_larger_than_volume_refused(self):
+        """Cinder's fetch_to_raw refuses an image larger than the volume."""
+        self.mock_fetch.side_effect = exception.ImageUnacceptable(
+            image_id='image-1',
+            reason="Image virtual size is 20GB and doesn't fit in a volume "
+                   "of size 10GB.")
+        volume = self._encrypted()
+
+        self.assertRaises(exception.ImageUnacceptable, self._copy, volume)
+
+        self.assertEqual(10, self.mock_fetch.call_args[1]['size'])
+        self._assert_no_device()
+        self._assert_volume_untouched(volume)
+        self.assertEqual([], os.listdir(self.tmp_dir))
+
+    def test_image_without_room_for_luks_header_refused(self):
+        """A 10G image fits a 10G volume, but not with the LUKS header."""
+        self.file_size = 10 * units.Gi + 2068480
+        volume = self._encrypted()
+
+        error = self.assertRaises(exception.ImageUnacceptable, self._copy,
+                                  volume)
+
+        self.assertIn('LUKS header', str(error))
+        self.assertIn('10739486720 bytes', str(error))
+        self.assertNotIn('truncate', [cmd[0] for cmd in self.commands])
+        volume.save.assert_not_called()
+        self.assertEqual([], os.listdir(self.tmp_dir))
+
+    def test_key_manager_failure_is_a_clean_error(self):
+        self.mock_key_get.side_effect = castellan_exception.KeyManagerError(
+            reason='key manager unreachable')
+        volume = self._encrypted()
+
+        error = self.assertRaises(exception.VolumeDriverException,
+                                  self._copy, volume)
+
+        self.assertIn('Cannot read the encryption key of volume vol-1',
+                      str(error))
+        self.assertIn('key manager unreachable', str(error))
+        self.mock_fetch.assert_not_called()
+        self._assert_no_device()
+        self._assert_volume_untouched(volume)
+        self.assertEqual([], os.listdir(self.tmp_dir))
+
+    def test_qemu_img_without_luks_refused(self):
+        """No LUKS support in qemu-img: refused before key or download."""
+        for luks_help in (
+                processutils.ProcessExecutionError(
+                    exit_code=1,
+                    stderr="qemu-img: Unknown file format 'luks'"),
+                'Supported luks options:\n  size=<size>   - Virtual disk '
+                'size\n'):
+            self.luks_help = luks_help
+            self.commands = []
+            volume = self._encrypted()
+
+            error = self.assertRaises(exception.VolumeDriverException,
+                                      self._copy, volume)
+
+            self.assertIn('qemu-img on this cinder-volume host cannot '
+                          'create LUKS images', str(error))
+            self.assertIn('key-secret, cipher-alg, cipher-mode, ivgen-alg',
+                          str(error))
+            self.mock_key_get.assert_not_called()
+            self.mock_fetch.assert_not_called()
+            self._assert_no_device()
+            self._assert_volume_untouched(volume)
+
+    def test_convert_failure_removes_temporary_files(self):
+        self.convert_error = processutils.ProcessExecutionError(
+            exit_code=1, stderr='qemu-img: error while writing')
+        volume = self._encrypted()
+
+        self.assertRaises(processutils.ProcessExecutionError, self._copy,
+                          volume)
+
+        # The passphrase file existed for qemu-img, and is gone with the
+        # fetched image.
+        self.assertEqual(self.PASSPHRASE, self.key_written)
+        self.assertEqual([], os.listdir(self.tmp_dir))
+        self.assertNotIn('truncate', [cmd[0] for cmd in self.commands])
+        volume.save.assert_not_called()
+
+    def test_fetch_failure_removes_temporary_files(self):
+        self.mock_fetch.side_effect = exception.ImageDownloadFailed(
+            image_href='image-1', reason='connection reset')
+        volume = self._encrypted()
+
+        self.assertRaises(exception.ImageDownloadFailed, self._copy, volume)
+
+        self.assertEqual([], os.listdir(self.tmp_dir))
+        self._assert_volume_untouched(volume)
+
+    # copy_image_to_volume of an encrypted volume's image
+
+    @mock.patch.object(vmstore_nfs.nfs.NfsDriver, 'copy_image_to_volume')
+    def test_encrypted_image_copied_as_is(self, mock_parent_copy):
+        """The upload of an encrypted volume is copied, then grown as raw.
+
+        Cinder's NFS copy resizes the file with qemu-img without a format,
+        which opens the LUKS image without its key and fails.
+        """
+        self.file_size = 1 * units.Gi
+        volume = self._encrypted()
+
+        self.driver.copy_image_to_volume(mock.sentinel.ctxt, volume,
+                                         mock.sentinel.image_service,
+                                         'image-1')
+
+        mock_parent_copy.assert_not_called()
+        self.mock_fetch.assert_called_once_with(
+            mock.sentinel.ctxt, mock.sentinel.image_service, 'image-1',
+            self.path, '1M', size=10, run_as_root=True, disable_sparse=False)
+        self.driver._execute.assert_called_once_with(
+            'truncate', '-s', '10G', self.path, run_as_root=True)
+        self.mock_rw.assert_called_once_with(self.path)
+        self.assertEqual({'format': 'raw'}, volume.admin_metadata)
+        self.assertEqual('key-1', volume.encryption_key_id)
+        self.mock_key_get.assert_not_called()
+        self._assert_no_device()
+
+    # copy_volume_to_image of an encrypted volume
+
+    def _upload(self, volume):
+        self.driver.copy_volume_to_image(
+            mock.sentinel.ctxt, volume, mock.sentinel.image_service,
+            {'id': 'image-2', 'disk_format': 'raw',
+             'container_format': 'bare'})
+
+    def test_upload_sends_raw_luks_file_as_is(self):
+        """Cinder's NFS upload reads the file: no device, no encryptor."""
+        self.mock_qemu_img_info.return_value = mock.Mock(
+            file_format='raw', backing_file=None)
+        volume = self._encrypted()
+
+        with mock.patch.object(vmstore_nfs.volume_utils,
+                               'upload_volume') as upload:
+            self._upload(volume)
+
+        upload.assert_called_once_with(
+            mock.sentinel.ctxt, mock.sentinel.image_service,
+            {'id': 'image-2', 'disk_format': 'raw',
+             'container_format': 'bare'},
+            self.path, volume, run_as_root=True)
+        self.assertEqual([], self.commands)
+        self._assert_no_device()
+
+    def test_upload_of_never_attached_volume_refused(self):
+        """The qcow2 placeholder cannot be read without the key."""
+        self.mock_qemu_img_info.return_value = mock.Mock(
+            file_format='qcow2', backing_file=None)
+        self.convert_error = processutils.ProcessExecutionError(
+            exit_code=1, stderr="qemu-img: Could not open 'volume-1': "
+                                "Parameter 'encrypt.key-secret' is required "
+                                "for cipher")
+        volume = self._encrypted()
+
+        with mock.patch.object(vmstore_nfs.volume_utils,
+                               'upload_volume') as upload:
+            error = self.assertRaises(exception.InvalidVolume, self._upload,
+                                      volume)
+
+        self.assertIn('encrypted volume vol-1 has never been attached',
+                      str(error))
+        upload.assert_not_called()
+        self.assertEqual([], self.commands)
+
+    def test_upload_of_unencrypted_volume_not_probed_again(self):
+        self.mock_qemu_img_info.return_value = mock.Mock(
+            file_format='raw', backing_file=None)
+        volume = self._encrypted()
+        volume.encryption_key_id = None
+
+        with mock.patch.object(vmstore_nfs.volume_utils,
+                               'upload_volume') as upload:
+            self._upload(volume)
+
+        upload.assert_called_once()
+        self.mock_qemu_img_info.assert_called_once_with(self.path,
+                                                        'volume-1')
 
 
 class VmstoreNfsDriverOnlineExtendStatsTestCase(_ExtendTestBase):
