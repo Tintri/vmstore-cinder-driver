@@ -175,11 +175,16 @@ class VmstoreNfsDriverTestCase(test.TestCase):
 
 
 class VmstoreNfsDriverQcow2DeprecationTestCase(test.TestCase):
-    """vmstore_qcow2_volumes is deprecated (VME-33): new volumes are raw.
+    """vmstore_qcow2_volumes is deprecated (VME-33) and ignored (VME-37).
 
-    Existing qcow2 volumes keep working (hybrid deployments), so 3.0.12
-    still honours the option, but says plainly that it is deprecated.
+    From 3.0.12 (rc2) every new empty volume is a raw file recorded raw,
+    whatever the option says, and a backend with the option True says once
+    that it is ignored. Existing qcow2 volumes (hybrid backends) keep their
+    per-volume handling, covered by the extend, attach, migrate and revert
+    test cases below.
     """
+
+    PATH = '/mnt/vmstore/share/volume-1'
 
     def setUp(self):
         set_vmstore_overrides()
@@ -210,30 +215,188 @@ class VmstoreNfsDriverQcow2DeprecationTestCase(test.TestCase):
         self.assertIn('raw', opt.deprecated_reason)
         self.assertFalse(opt.default)
 
-    @mock.patch.object(vmstore_nfs, 'LOG')
-    def test_setup_warns_when_qcow2_volumes_enabled(self, mock_log):
-        self.configuration.vmstore_qcow2_volumes = True
-        driver = self._driver()
+    @staticmethod
+    def _setup(driver):
         with mock.patch.object(driver, '_validate_required_options'), \
                 mock.patch.object(driver, '_do_setup', return_value=True), \
                 mock.patch.object(driver, '_ensure_shares_mounted'):
             driver.do_setup(mock.sentinel.ctxt)
+
+    @staticmethod
+    def _new_volume(encryption_key_id=None):
+        volume = mock.MagicMock(size=1, admin_metadata={},
+                                encryption_key_id=encryption_key_id)
+        volume.name = 'volume-1'
+        return volume
+
+    def _create(self, driver, volume, create=None):
+        """Run a create with the file helpers mocked; return their calls.
+
+        :param create: the driver method to call, _do_create_volume if None
+        :returns: a mock whose mock_calls list the file helper calls in
+                  order (qcow2, sparse, regular, perms)
+        """
+        files = mock.Mock()
+        with mock.patch.object(driver, 'local_path', return_value=self.PATH), \
+                mock.patch.object(driver, '_create_qcow2_file',
+                                  new=files.qcow2), \
+                mock.patch.object(driver, '_create_sparsed_file',
+                                  new=files.sparse), \
+                mock.patch.object(driver, '_create_regular_file',
+                                  new=files.regular), \
+                mock.patch.object(driver, '_set_rw_permissions',
+                                  new=files.perms):
+            (create or driver._do_create_volume)(volume)
+        return files
+
+    @staticmethod
+    def _qcow2_option_warnings(mock_log):
+        return [c[0][0] for c in mock_log.warning.call_args_list
+                if 'vmstore_qcow2_volumes' in c[0][0]]
+
+    @mock.patch.object(vmstore_nfs, 'LOG')
+    def test_setup_warns_when_qcow2_volumes_enabled(self, mock_log):
+        self.configuration.vmstore_qcow2_volumes = True
+        driver = self._driver()
+        self._setup(driver)
 
         warnings = [c[0][0] for c in mock_log.warning.call_args_list]
         self.assertEqual(1, len(warnings))
         self.assertIn('vmstore_qcow2_volumes', warnings[0])
         self.assertIn('deprecated', warnings[0])
+        self.assertIn('ignored', warnings[0])
 
     @mock.patch.object(vmstore_nfs, 'LOG')
     def test_setup_does_not_warn_when_qcow2_volumes_disabled(self, mock_log):
         self.configuration.vmstore_qcow2_volumes = False
         driver = self._driver()
-        with mock.patch.object(driver, '_validate_required_options'), \
-                mock.patch.object(driver, '_do_setup', return_value=True), \
-                mock.patch.object(driver, '_ensure_shares_mounted'):
-            driver.do_setup(mock.sentinel.ctxt)
+        self._setup(driver)
 
         mock_log.warning.assert_not_called()
+
+    def test_option_true_creates_raw_file_recorded_raw(self):
+        """VME-37 acceptance: the option no longer makes a qcow2 file."""
+        self.configuration.vmstore_qcow2_volumes = True
+        driver = self._driver()
+        volume = self._new_volume()
+
+        files = self._create(driver, volume)
+
+        # Cinder's raw branch: sparse file (vmstore_sparsed_volumes), then
+        # permissions, then the record saved as admin.
+        self.assertEqual([mock.call.sparse(self.PATH, 1),
+                          mock.call.perms(self.PATH)], files.mock_calls)
+        self.assertEqual({'format': 'raw'}, volume.admin_metadata)
+        volume.obj_as_admin.assert_called_once_with()
+        volume.save.assert_called_once_with()
+        self.assertEqual('raw', driver.format)
+
+    def test_option_true_without_sparse_creates_regular_raw_file(self):
+        self.configuration.vmstore_qcow2_volumes = True
+        self.configuration.vmstore_sparsed_volumes = False
+        driver = self._driver()
+        volume = self._new_volume()
+
+        files = self._create(driver, volume)
+
+        self.assertEqual([mock.call.regular(self.PATH, 1),
+                          mock.call.perms(self.PATH)], files.mock_calls)
+        self.assertEqual({'format': 'raw'}, volume.admin_metadata)
+        volume.save.assert_called_once_with()
+
+    def test_option_false_creates_the_same_raw_file(self):
+        self.configuration.vmstore_qcow2_volumes = False
+        driver = self._driver()
+        volume = self._new_volume()
+
+        files = self._create(driver, volume)
+
+        self.assertEqual([mock.call.sparse(self.PATH, 1),
+                          mock.call.perms(self.PATH)], files.mock_calls)
+        self.assertEqual({'format': 'raw'}, volume.admin_metadata)
+
+    def test_create_volume_with_option_true_records_raw(self):
+        """create_volume is the only caller of _do_create_volume."""
+        self.configuration.vmstore_qcow2_volumes = True
+        driver = self._driver()
+        volume = self._new_volume()
+        share = '192.168.1.1:/tintri/test_share'
+
+        with mock.patch.object(driver, '_ensure_shares_mounted'), \
+                mock.patch.object(driver, '_get_share_path',
+                                  return_value=share), \
+                mock.patch.object(driver, 'refresh_hypervisor') as refresh:
+            files = self._create(driver, volume, driver.create_volume)
+
+        self.assertEqual([mock.call.sparse(self.PATH, 1),
+                          mock.call.perms(self.PATH)], files.mock_calls)
+        self.assertEqual({'format': 'raw'}, volume.admin_metadata)
+        refresh.assert_called_once_with(volume)
+
+    def test_format_state_never_becomes_qcow2(self):
+        """self.format is shared by every volume of the backend.
+
+        Cinder's create sets it to 'qcow2' for good after the first qcow2
+        file, so later records (encrypted volumes too) said qcow2.
+        """
+        self.configuration.vmstore_qcow2_volumes = True
+        driver = self._driver()
+
+        for _ in range(3):
+            volume = self._new_volume()
+            files = self._create(driver, volume)
+            files.qcow2.assert_not_called()
+            self.assertEqual('raw', volume.admin_metadata['format'])
+            self.assertEqual('raw', driver.format)
+
+    @mock.patch.object(vmstore_nfs.nfs.NfsDriver, '_do_create_volume')
+    def test_encrypted_volume_keeps_cinder_create(self, parent_create):
+        """Cinder's encrypted branch never read the option; it is unchanged."""
+        self.configuration.vmstore_qcow2_volumes = True
+        driver = self._driver()
+        volume = self._new_volume(encryption_key_id='key-1')
+
+        files = self._create(driver, volume)
+
+        parent_create.assert_called_once_with(volume)
+        self.assertEqual([], files.mock_calls)
+        self.assertEqual('raw', driver.format)
+
+    @mock.patch.object(vmstore_nfs, 'LOG')
+    def test_ignored_warning_logged_once_per_backend(self, mock_log):
+        self.configuration.vmstore_qcow2_volumes = True
+        backends = [self._driver(), self._driver()]
+
+        for driver in backends:
+            self._setup(driver)
+            for _ in range(3):
+                self._create(driver, self._new_volume())
+
+        warnings = self._qcow2_option_warnings(mock_log)
+        self.assertEqual(2, len(warnings))
+        for warning in warnings:
+            self.assertIn('ignored', warning)
+            self.assertIn('raw', warning)
+
+    @mock.patch.object(vmstore_nfs, 'LOG')
+    def test_create_path_warns_once_without_setup(self, mock_log):
+        self.configuration.vmstore_qcow2_volumes = True
+        driver = self._driver()
+
+        for _ in range(3):
+            self._create(driver, self._new_volume())
+
+        self.assertEqual(1, len(self._qcow2_option_warnings(mock_log)))
+
+    @mock.patch.object(vmstore_nfs, 'LOG')
+    def test_create_does_not_warn_with_option_false(self, mock_log):
+        self.configuration.vmstore_qcow2_volumes = False
+        driver = self._driver()
+
+        self._create(driver, self._new_volume())
+
+        self.assertEqual([], self._qcow2_option_warnings(mock_log))
+
 
 class VmstoreNfsDriverDeleteVolumeTestCase(test.TestCase):
     """Test cases for delete_volume functionality."""
@@ -1808,19 +1971,30 @@ class VmstoreNfsDriverMigrateVolumeTestCase(_ExtendTestBase):
             exception.VolumeMigrationFailed, self._migrate,
             self._host(self.OTHER, vmstore_qcow2_volumes=False))
 
-    @mock.patch('cinder.objects.VolumeList.get_all_by_host', return_value=[])
-    def test_stats_report_the_format_new_volumes_get(self, mock_get_volumes):
+    def _pool_stats(self):
         self.driver._mounted_shares = [self.SHARE]
         self.driver._execute.return_value = ('4096 26214400 13107200', '')
         self._patch_driver('_ensure_shares_mounted')
         self._patch_driver('_get_mount_point_for_share',
                            return_value='/mnt/share')
         self._patch_driver('_scan_share', return_value=(0, 0))
+        with mock.patch('cinder.objects.VolumeList.get_all_by_host',
+                        return_value=[]):
+            self.driver._update_volume_stats()
+        return self.driver._stats['pools'][0]
 
-        self.driver._update_volume_stats()
+    def test_stats_report_the_format_new_volumes_get(self):
+        self.assertIs(False, self._pool_stats()['vmstore_qcow2_volumes'])
 
-        self.assertIs(
-            False, self.driver._stats['pools'][0]['vmstore_qcow2_volumes'])
+    def test_stats_report_raw_with_the_option_true(self):
+        """New volumes are raw whatever the option says (VME-37).
+
+        Required: a 3.0.12 migrate_volume source refuses to send a raw
+        volume to a destination that does not report False.
+        """
+        self.configuration.vmstore_qcow2_volumes = True
+
+        self.assertIs(False, self._pool_stats()['vmstore_qcow2_volumes'])
 
 
 class VmstoreNfsDriverRevertToSnapshotTestCase(_ExtendTestBase):
