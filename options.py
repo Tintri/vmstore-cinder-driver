@@ -66,9 +66,12 @@ VMSTORE_CONNECTION_OPTS = [
                     'If not set, attempts to resolve from Keystone config.'),
     cfg.IntOpt('vmstore_refresh_retry_count',
                default=1,
-               help='Specifies the number of times to repeat Vmstore RESTful '
-                    'API call to cinder/host/refresh in case of connection '
-                    'errors or Vmstore appliance retriable errors.'),
+               help='Number of extra attempts for the hypervisor refresh '
+                    'request (cinder/host/refresh) when it gets no answer '
+                    '(connection error or connect timeout), HTTP 429 '
+                    '(VMstore\'s refresh queue is full) or a 5xx answer. '
+                    'Other errors and read timeouts are not retried. 0 or a '
+                    'negative value: one attempt.'),
     cfg.IntOpt('vmstore_get_vd_timeout',
                default=8,
                help='Cap in seconds on the sleep between two virtual disk '

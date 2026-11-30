@@ -242,7 +242,8 @@ else
 fi
 
 echo "### S3 $(ts) snapshot with a clone, then delete"
-# 3.0.12: VMstore refuses (ERR-API-3107) while the clone exists and the driver raises
+# 3.0.12: VMstore refuses (ERR-API-3107; "its live VM is still present" is filesystem
+# error 27035) while the clone exists and the driver raises
 # SnapshotIsBusy, so Cinder keeps the snapshot available; it deletes once the clone is
 # gone. Before 3.0.12 the driver reported success and the VMstore snapshot stayed.
 P3=$(new_vol "$PREFIX-s3-src" "--size 1 --type $VOLUME_TYPE"); s=
