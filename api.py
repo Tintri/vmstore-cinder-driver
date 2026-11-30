@@ -25,6 +25,11 @@
                    is not retried; delete(missing_ok=False) lets a caller
                    check that the object is really gone. Snapshot delete
                    does not retry ERR-API-3107 (snapshot still shared).
+                   [VME-49] Transport errors are raised as VmstoreException
+                   (CONNECTION_ERROR, CONNECTION_ABORTED, TIMEOUT,
+                   TRANSPORT_ERROR). A request is sent again only when that
+                   is safe: snapshot and clone POSTs never once VMstore may
+                   have them, and no 4xx answer.
 """
 
 import hashlib
@@ -37,6 +42,7 @@ from eventlet import greenthread
 from oslo_log import log as logging
 from oslo_utils import strutils
 import requests
+import urllib3
 
 from cinder import exception
 from cinder.i18n import _
@@ -45,11 +51,33 @@ LOG = logging.getLogger(__name__)
 
 ASYNC_WAIT = 0.25
 
+# Codes of the VmstoreException raised when a request gets no answer
+# (VME-49). Never RESOURCE_NOT_FOUND, which delete() counts as deleted.
+#   CONNECTION_ERROR: the request never left: connection refused, host name
+#     not resolved, connect timeout. Safe to send again, whatever the verb.
+#   CONNECTION_ABORTED: the connection dropped once the request may have
+#     gone out ("Connection aborted", reset, broken answer).
+#   TIMEOUT: no answer within vmstore_rest_read_timeout; VMstore has the
+#     request.
+#   TRANSPORT_ERROR: anything else, such as TLS errors.
+CONNECTION_ERROR = 'CONNECTION_ERROR'
+CONNECTION_ABORTED = 'CONNECTION_ABORTED'
+TIMEOUT = 'TIMEOUT'
+TRANSPORT_ERROR = 'TRANSPORT_ERROR'
+
+# Verbs that may be sent again after VMstore may have received them.
+IDEMPOTENT_METHODS = ('get', 'delete')
+
 
 class VmstoreException(exception.VolumeDriverException):
-    """Exception class for VMstore driver errors."""
+    """Exception class for VMstore driver errors.
 
-    def __init__(self, data=None, **kwargs):
+    http_status is the HTTP status of VMstore's answer, or None when there
+    was no answer.
+    """
+
+    def __init__(self, data=None, http_status=None, **kwargs):
+        self.http_status = http_status
         defaults = {
             'typeId': 'VmstoreError',
             'code': 'ERR_API',
@@ -154,7 +182,9 @@ class VmstoreClones(VmstoreCollections):
     # ERR-API-3206 (CLONE_REQUEST_FAILED) is not retried: the array already
     # retries a clone while its filesystem service is busy, and after a
     # failed attempt the destination path may exist, so another request
-    # fails the same way (VMTS-225).
+    # fails the same way (VMTS-225). Since VME-49 no POST is sent again
+    # once VMstore may have it (see VmstoreProxy._execute); the code stays
+    # listed so the clone never depends on that rule alone.
     NO_RETRY_CODES = ('ERR-API-3206',)
 
     def __init__(self, proxy):
@@ -253,8 +283,10 @@ class VmstoreCinderRefresh(VmstoreCollections):
 
         Overrides base create() to use _execute_strict, which retries only
         failures that another attempt can fix, with its own budget
-        (vmstore_refresh_retry_count), and then raises. The caller,
-        refresh_hypervisor, logs the failure and goes on.
+        (vmstore_refresh_retry_count), and then raises. VMstore ignores a
+        refresh for a host already in its queue, so the request is retried
+        like a GET. The caller, refresh_hypervisor, logs the failure and
+        goes on.
         """
         LOG.debug('Create %s: %s', self.subj, payload)
         return self.proxy._execute_strict('post', self.root, payload)
@@ -361,50 +393,81 @@ class VmstoreProxy(object):
     # ------------------------------------------------------------------
 
     def _execute(self, method, path, payload=None, no_retry_codes=()):
-        """Retry loop: up to retries+1 attempts with backoff and session refresh.
+        """Send a request, and send it again only when that is safe.
 
-        On each failure the error is logged and the session is refreshed before
-        the next attempt. After exhausting all attempts the last exception is
-        re-raised. An error whose code is in no_retry_codes is raised at once.
+        Up to retries (vmstore_rest_retry_count) more sends, each after
+        delay() and update_host(), while _may_resend allows it: the request
+        never reached VMstore (CONNECTION_ERROR), whatever the verb, or the
+        verb is GET or DELETE and VMstore answered 5xx (RESOURCE_BUSY
+        included) or the connection dropped (CONNECTION_ABORTED).
+
+        Raised at once: any 4xx (a 401 logs in again and resends once
+        within the attempt, see _attempt), a read timeout (TIMEOUT), TLS
+        and other transport errors, a code in no_retry_codes, and any
+        failure of a POST or PUT that may have reached VMstore. POST
+        cinder/snapshot, POST cinder/clone and POST vm (remote clone)
+        create objects, so a resend could make a second one (VME-49).
+        After the last attempt its error is raised.
         """
-        last_error = None
         info = '%s %s' % (method.upper(), self.url(path))
-        for attempt in range(self.retries + 1):
-            if last_error:
+        attempts = max(self.retries, 0) + 1
+        for attempt in range(attempts):
+            if attempt:
                 self.delay(attempt)
                 self.update_host()
-                LOG.debug('Retry %s attempt %s/%s after: %s',
-                          info, attempt, self.retries, last_error)
+                LOG.debug('Retry %s attempt %s/%s', info, attempt,
+                          self.retries)
             try:
                 return self._attempt(method, path, payload)
             except VmstoreException as exc:
-                last_error = exc
                 LOG.error('Failed %s: %s', info, exc)
-                if exc.code in no_retry_codes:
+                if (exc.code in no_retry_codes
+                        or not self._may_resend(
+                            exc, method in IDEMPOTENT_METHODS)):
                     raise
-        LOG.error('Reached maximum %s retries for %s: %s',
-                  self.retries, info, last_error)
-        raise last_error or VmstoreException(
-            message=_('All %s retries exhausted for %s') % (self.retries, info))
+                if attempt == attempts - 1:
+                    LOG.error('Reached maximum %s retries for %s',
+                              self.retries, info)
+                    raise
+
+    @staticmethod
+    def _may_resend(error, idempotent):
+        """True if sending the failed request again is safe and may help.
+
+        :param error: the VmstoreException the request failed with
+        :param idempotent: True if VMstore may get the request twice
+        """
+        if error.code == CONNECTION_ERROR:
+            return True
+        if not idempotent:
+            return False
+        if error.http_status is not None:
+            return error.http_status >= requests.codes.server_error
+        return error.code in (CONNECTION_ABORTED, 'RESOURCE_BUSY')
 
     def _execute_strict(self, method, path, payload=None):
         """Send a request with its own retry budget, refresh_retries.
 
-        Used by VmstoreCinderRefresh. Up to refresh_retries more attempts
-        (vmstore_refresh_retry_count; a negative value means none), each
-        after delay() and update_host() as in _execute, when the request
-        gets no answer (a connection error or a connect timeout) or gets
-        HTTP 429 (VMstore's refresh queue is full) or a 5xx answer. Raised
-        at once: other 4xx answers, TLS errors, and a read timeout: VMstore
-        queues the refresh and answers at once, so a read timeout means it
-        has the request, and another attempt could wait
-        vmstore_rest_read_timeout again. A 401 logs in again and resends
-        once within the attempt, as _attempt does.
+        Used by VmstoreCinderRefresh, whose request VMstore may get twice:
+        it ignores a refresh for a host already in its queue. Up to
+        refresh_retries more attempts (vmstore_refresh_retry_count), each
+        after delay() and update_host() as in _execute, when _may_resend
+        allows it for an idempotent request: no connection
+        (CONNECTION_ERROR), a dropped connection (CONNECTION_ABORTED) or a
+        5xx answer. VMstore answers a full refresh queue with HTTP 500
+        ERR-API-9926 (OPENSTACK_HOST_REFRESH_TOO_MANY_REQUESTS). HTTP 429
+        is retried too; VMstore does not send it for a refresh. Raised at
+        once: other 4xx answers, TLS errors (TRANSPORT_ERROR), and a read
+        timeout (TIMEOUT): VMstore queues the refresh and answers at once,
+        so a read timeout means it has the request, and another attempt
+        could wait vmstore_rest_read_timeout again. A 401 logs in again and
+        resends once within the attempt, as _attempt does.
 
         The error raised after the last attempt has the same form as with
-        one attempt: no answer raises RESOURCE_NOT_FOUND, an error answer
-        raises VMstore's error. Before VME-48 the first failure was raised
-        at once, so the option never added an attempt.
+        one attempt: no answer raises the codes _execute uses (VME-49;
+        before, RESOURCE_NOT_FOUND), an error answer raises VMstore's
+        error. Before VME-48 the first failure was raised at once, so the
+        option never added an attempt.
         """
         attempts = max(self.refresh_retries, 0) + 1
         info = '%s %s' % (method.upper(), self.url(path))
@@ -413,25 +476,19 @@ class VmstoreProxy(object):
                 self.delay(attempt - 1)
                 self.update_host()
             try:
-                response = self._send_raw(method, path, payload)
+                response = self._send(method, path, payload)
                 if (response.status_code == requests.codes.unauthorized
                         and self._auth()):
-                    response = self._send_raw(method, path, payload)
-            except Exception as exc:
-                error = VmstoreException(str(exc), code='RESOURCE_NOT_FOUND')
-                retriable = (
-                    isinstance(exc, requests.exceptions.ConnectionError)
-                    and not isinstance(exc, requests.exceptions.SSLError))
-            else:
+                    response = self._send(method, path, payload)
                 if response.ok:
                     return self._parse_content(response)
-                retriable = (
-                    response.status_code == requests.codes.too_many_requests
-                    or response.status_code >= requests.codes.server_error)
-                try:
-                    error = VmstoreException(self._parse_content(response))
-                except VmstoreException as parse_error:
-                    error = parse_error
+                error = VmstoreException(self._parse_content(response),
+                                         http_status=response.status_code)
+            except VmstoreException as exc:
+                error = exc
+            retriable = (
+                self._may_resend(error, idempotent=True)
+                or error.http_status == requests.codes.too_many_requests)
             if not retriable or attempt == attempts:
                 raise error
             LOG.warning('%(info)s failed (attempt %(attempt)s of '
@@ -441,10 +498,10 @@ class VmstoreProxy(object):
 
     def _attempt(self, method, path, payload=None):
         """Single attempt: send request, re-auth on 401, collect response."""
-        response = self._send_raw(method, path, payload)
+        response = self._send(method, path, payload)
         if response.status_code == requests.codes.unauthorized:
             if self._auth():
-                response = self._send_raw(method, path, payload)
+                response = self._send(method, path, payload)
         return self._collect(method, response)
 
     def _collect(self, method, response):
@@ -477,7 +534,7 @@ class VmstoreProxy(object):
         results = list(content['items'])
         next_path, next_payload = self._next_link(content)
         while next_path:
-            r = self._send_raw('get', next_path, next_payload)
+            r = self._send('get', next_path, next_payload)
             c = self._parse_content(r)
             self._check_error(r, c)
             if isinstance(c, dict):
@@ -490,6 +547,47 @@ class VmstoreProxy(object):
     # ------------------------------------------------------------------
     # HTTP primitives
     # ------------------------------------------------------------------
+
+    def _send(self, method, path, payload=None):
+        """Send one request with _send_raw.
+
+        A requests exception is raised as a VmstoreException with one of
+        the codes CONNECTION_ERROR, CONNECTION_ABORTED, TIMEOUT or
+        TRANSPORT_ERROR (VME-49). Before, it went past every caller that
+        handles VmstoreException.
+        """
+        try:
+            return self._send_raw(method, path, payload)
+        except requests.exceptions.RequestException as exc:
+            raise VmstoreException(
+                code=self._transport_error_code(exc),
+                message='%s %s: %s' % (method.upper(), self.url(path),
+                                       exc)) from exc
+
+    @staticmethod
+    def _transport_error_code(exc):
+        """Return the VmstoreException code for a requests exception."""
+        if isinstance(exc, requests.exceptions.ConnectTimeout):
+            return CONNECTION_ERROR
+        if isinstance(exc, requests.exceptions.Timeout):
+            return TIMEOUT
+        if isinstance(exc, requests.exceptions.SSLError):
+            return TRANSPORT_ERROR
+        if isinstance(exc, requests.exceptions.ConnectionError):
+            # Refused or unresolved: urllib3 could not open a connection,
+            # so nothing was sent. Without that cause the request may have
+            # gone out before the connection dropped.
+            cause = exc.args[0] if exc.args else None
+            if isinstance(cause, urllib3.exceptions.MaxRetryError):
+                cause = cause.reason
+            if isinstance(cause, (urllib3.exceptions.NewConnectionError,
+                                  urllib3.exceptions.ConnectTimeoutError)):
+                return CONNECTION_ERROR
+            return CONNECTION_ABORTED
+        if isinstance(exc, (requests.exceptions.ChunkedEncodingError,
+                            requests.exceptions.ContentDecodingError)):
+            return CONNECTION_ABORTED
+        return TRANSPORT_ERROR
 
     def _send_raw(self, method, path, payload=None):
         """Send one HTTP request. No retry, no error handling, no side effects."""
@@ -521,7 +619,8 @@ class VmstoreProxy(object):
         except (TypeError, ValueError) as exc:
             raise VmstoreException(
                 code='INVALID_ARGUMENT',
-                message=_('JSON parse error on response: %s') % exc)
+                message=_('JSON parse error on response: %s') % exc,
+                http_status=response.status_code)
 
     def _check_error(self, response, content):
         """Raise VmstoreException for every error response.
@@ -536,26 +635,33 @@ class VmstoreProxy(object):
             because it can also mean a wrong endpoint or API version.
           - 500 RESOURCE_BUSY: propagated so the caller can retry.
 
+        Every error carries the answer's HTTP status (http_status), which
+        _execute uses to decide whether to send the request again.
         Snapshot-delete with active clones is logged before raising.
         """
         if response.ok:
             return
-        if (response.status_code == requests.codes.not_found
+        status = response.status_code
+        if (status == requests.codes.not_found
                 and response.request.method == 'DELETE'):
             if isinstance(content, dict):
-                raise VmstoreException(content, code='RESOURCE_NOT_FOUND')
+                raise VmstoreException(content, code='RESOURCE_NOT_FOUND',
+                                       http_status=status)
             raise VmstoreException(code='RESOURCE_NOT_FOUND',
-                                   message=_('Not found (HTTP 404)'))
+                                   message=_('Not found (HTTP 404)'),
+                                   http_status=status)
         # Typed not-found
         if (isinstance(content, dict)
                 and content.get('message')
                 and 'does not exist' in content['message']):
-            raise VmstoreException(content['message'], code='RESOURCE_NOT_FOUND')
+            raise VmstoreException(content['message'],
+                                   code='RESOURCE_NOT_FOUND',
+                                   http_status=status)
         # Resource busy — let the retry loop handle it
-        if (response.status_code == requests.codes.server_error
+        if (status == requests.codes.server_error
                 and isinstance(content, dict)
                 and content.get('code') == 'RESOURCE_BUSY'):
-            raise VmstoreException(content)
+            raise VmstoreException(content, http_status=status)
         # Shared snapshot on delete: VMstore's text for filesystem error
         # 27035, sent with ERR-API-3107 (see VmstoreSnapshots).
         if (isinstance(content, dict)
@@ -563,7 +669,7 @@ class VmstoreProxy(object):
                     content.get('causeDetails') or '')):
             LOG.info('VMstore refused to delete a snapshot that clones '
                      'still use (ERR-API-3107, filesystem error 27035)')
-        raise VmstoreException(content)
+        raise VmstoreException(content, http_status=status)
 
     def _next_link(self, content):
         """Return (path, payload) for the next page link, or (None, None)."""
@@ -593,7 +699,9 @@ class VmstoreProxy(object):
         if version:
             payload['fullApiVersion'] = version
         self.delete_bearer()
-        response = self._send_raw('post', '/session/login', payload)
+        # Transport errors are VmstoreExceptions (VME-49), which _do_setup
+        # catches to try again.
+        response = self._send('post', '/session/login', payload)
         if 'JSESSIONID' in response.cookies:
             token = response.cookies['JSESSIONID']
             if token:
