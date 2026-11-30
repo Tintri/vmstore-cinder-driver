@@ -128,9 +128,11 @@ def find_backend_config_by_nas_host(nas_host):
     """Find the first backend configuration whose nas_host matches.
 
     Iterates over every backend listed in ``enabled_backends`` and returns
-    the config group for the first one whose ``nas_host`` option matches.
-    Backends without a ``nas_host`` option (e.g. non-NFS backends) are
-    skipped.
+    the config group for the first one whose ``nas_host`` option matches
+    the given string exactly. Backends without a ``nas_host`` option (e.g.
+    non-NFS backends) and sections with no registered options are skipped.
+    A missing or empty ``enabled_backends`` (a single backend configured
+    in [DEFAULT]) means there is no other section to match.
 
     :param nas_host: NAS host to match against each backend's configuration.
     :returns: A ``cinder.volume.configuration.Configuration`` wrapper for the
@@ -139,9 +141,9 @@ def find_backend_config_by_nas_host(nas_host):
         such as ``vmstore_rest_port`` resolve to their defaults rather than
         ``None`` (unlike the raw ``CONF[backend_name]`` group).
     """
-    for backend_name in CONF.enabled_backends:
-        backend_conf = CONF[backend_name]
+    for backend_name in CONF.enabled_backends or []:
         try:
+            backend_conf = CONF[backend_name]
             if backend_conf.nas_host == nas_host:
                 conf = config.Configuration(options.VMSTORE_NFS_OPTS,
                                             config_group=backend_name)

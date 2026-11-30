@@ -1883,6 +1883,276 @@ class VmstoreNfsDriverRevertToSnapshotTestCase(_ExtendTestBase):
                       vmstore_nfs.VmstoreNfsDriver.__dict__)
 
 
+class VmstoreNfsDriverEncryptedVolumeTestCase(_ExtendTestBase):
+    """Encrypted volumes are handled as their probed format (VME-48).
+
+    Cinder creates them as qcow2 files with LUKS inside and records the
+    backend's format, raw. The raw-wins rule (VMTS-252) would hand such a
+    file to Nova as raw; the guest cannot write the file's header, so the
+    probe is trusted for them, as in 3.0.9.
+    """
+
+    OTHER = '192.168.1.2:/tintri/other_share'
+
+    def setUp(self):
+        super().setUp()
+        self._patch_driver('_get_share_path',
+                           return_value='192.168.1.1:/tintri/test_share')
+        # What Cinder records for an encrypted volume on a raw backend.
+        self.mock_recorded_format.return_value = 'raw'
+        self.mock_raw_file_size.return_value = 10 * units.Gi
+
+    def _encrypted(self, **kwargs):
+        volume = self._volume(**kwargs)
+        volume['encryption_key_id'] = 'key-1'
+        return volume
+
+    def _connect(self, volume):
+        return self.driver.initialize_connection(volume, {'host': 'compute'})
+
+    # _volume_file_format
+
+    def test_recorded_raw_probe_qcow2_is_qcow2(self):
+        volume = self._encrypted(attachments=[])
+
+        self.assertEqual('qcow2',
+                         self.driver._volume_file_format(volume, 'qcow2'))
+        self.mock_recorded_format.assert_not_called()
+
+    def test_attached_as_raw_is_still_the_probe(self):
+        """A raw connection_info (left by an earlier driver) is ignored."""
+        volume = self._encrypted(attachments=[_attachment(
+            connection_info={'driver_volume_type': 'nfs', 'format': 'raw'})])
+
+        self.assertEqual('qcow2',
+                         self.driver._volume_file_format(volume, 'qcow2'))
+
+    def test_probe_raw_is_raw(self):
+        """A raw LUKS file probes raw (Cinder maps luks to raw)."""
+        self.assertEqual('raw', self.driver._volume_file_format(
+            self._encrypted(attachments=[]), 'raw'))
+
+    def test_unencrypted_recorded_raw_probe_qcow2_stays_raw(self):
+        """The same file without a key is still handled as raw."""
+        self.assertEqual('raw', self.driver._volume_file_format(
+            self._volume(attachments=[]), 'qcow2'))
+
+    # initialize_connection
+
+    def test_attach_reports_qcow2_to_nova(self):
+        self.mock_qemu_img_info.return_value = _img_info('qcow2', 10)
+
+        info = self._connect(self._encrypted(attachments=[]))
+
+        self.assertEqual('qcow2', info['data']['format'])
+        self.assertTrue(info['data']['encrypted'])
+        self.mock_resize_image.assert_not_called()
+        self.driver._execute.assert_not_called()
+
+    def test_attach_qcow2_smaller_than_volume_is_not_resized(self):
+        """Extends by earlier drivers grew only the file length."""
+        self.mock_qemu_img_info.return_value = _img_info('qcow2', 10)
+
+        with mock.patch.object(vmstore_nfs, 'LOG') as mock_log:
+            info = self._connect(self._encrypted(size=20, attachments=[]))
+
+        self.assertEqual('qcow2', info['data']['format'])
+        self.mock_resize_image.assert_not_called()
+        self.driver._execute.assert_not_called()
+        mock_log.warning.assert_called_once()
+        self.assertIn('encrypted qcow2', mock_log.warning.call_args[0][0])
+
+    def test_attach_raw_luks_smaller_than_volume_is_grown(self):
+        """A raw (LUKS) encrypted file is grown like any raw file."""
+        self.mock_qemu_img_info.return_value = _img_info('raw', 10)
+        # attach check, locked re-check, grow, verify
+        self.mock_raw_file_size.side_effect = [10 * units.Gi, 10 * units.Gi,
+                                               10 * units.Gi, 20 * units.Gi]
+
+        info = self._connect(self._encrypted(size=20, attachments=[]))
+
+        self.assertEqual('raw', info['data']['format'])
+        self.driver._execute.assert_called_once_with(
+            'truncate', '-s', '20G', self.path, run_as_root=True)
+
+    # extend_volume
+
+    def test_detached_extend_of_qcow2_is_refused(self):
+        """qemu-img resize would need the key; truncate would not grow it."""
+        self.mock_qemu_img_info.return_value = _img_info('qcow2', 10)
+        self.mock_raw_file_size.side_effect = [10 * units.Gi, 20 * units.Gi]
+        volume = self._encrypted(attach_status='detached', attachments=[])
+
+        exc = self.assertRaises(exception.ExtendVolumeError,
+                                self.driver.extend_volume, volume, 20)
+
+        self.assertIn('encrypted qcow2', str(exc))
+        self.driver._execute.assert_not_called()
+        self.mock_resize_image.assert_not_called()
+
+    def test_attached_extend_of_qcow2_is_refused_before_nova(self):
+        self.mock_qemu_img_info.return_value = _img_info('qcow2', 10)
+        self.mock_raw_file_size.side_effect = [10 * units.Gi, 20 * units.Gi]
+        self.mock_get_server.return_value = _server('SHUTOFF')
+        volume = self._encrypted(attachments=[_attachment(
+            connection_info={'driver_volume_type': 'nfs', 'format': 'raw'})])
+
+        self.assertRaises(exception.ExtendVolumeError,
+                          self.driver.extend_volume, volume, 20)
+
+        self.mock_get_server.assert_not_called()
+        self.driver._execute.assert_not_called()
+        self.mock_resize_image.assert_not_called()
+
+    def test_detached_extend_of_raw_luks_is_grown(self):
+        self.mock_qemu_img_info.return_value = _img_info('raw', 10)
+        self.mock_raw_file_size.side_effect = [10 * units.Gi, 20 * units.Gi]
+        volume = self._encrypted(attach_status='detached', attachments=[])
+
+        self.driver.extend_volume(volume, 20)
+
+        self.driver._execute.assert_called_once_with(
+            'truncate', '-s', '20G', self.path, run_as_root=True)
+
+    # migrate_volume, revert_to_snapshot, clones
+
+    def test_migrate_of_qcow2_to_another_share_is_refused(self):
+        self.mock_qemu_img_info.return_value = _img_info('qcow2', 10)
+        host = {'host': 'host-b@vmstore-b#%s' % self.OTHER,
+                'capabilities': {'vendor_name': self.driver.vendor_name,
+                                 'vmstore_qcow2_volumes': False}}
+
+        exc = self.assertRaises(
+            exception.VolumeMigrationFailed, self.driver.migrate_volume,
+            mock.sentinel.ctxt, self._encrypted(attachments=[]), host)
+
+        self.assertIn('qcow2', str(exc))
+
+    def test_revert_of_qcow2_is_refused(self):
+        """The header decides, so an encrypted qcow2 is refused as before."""
+        self.mock_qemu_img_info.return_value = _img_info('qcow2', 10)
+
+        self.assertRaises(exception.VolumeDriverException,
+                          self.driver.revert_to_snapshot, None,
+                          self._encrypted(attachments=[]),
+                          mock.Mock(id='snap-1'))
+        self.driver._execute.assert_not_called()
+
+    def test_clone_keeps_inherited_raw_record_but_is_handled_as_probed(self):
+        """The raw record a clone inherits is ignored once it is encrypted."""
+        clone = mock.MagicMock(id='vol-new', admin_metadata={},
+                               encryption_key_id='key-2',
+                               volume_attachment=[])
+
+        self.driver._inherit_volume_format(clone, self._encrypted())
+
+        self.assertEqual('raw', clone.admin_metadata['format'])
+        self.assertEqual('qcow2',
+                         self.driver._volume_file_format(clone, 'qcow2'))
+
+
+class VmstoreNfsDriverSourceBackendTestCase(_ExtendTestBase):
+    """Which backend holds a snapshot's source volume (VME-48).
+
+    The host part of the source volume's provider_location is compared
+    with nas_host strings: this backend's, then each enabled backend's.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.real_find = vmstore_nfs.utils.find_backend_config_by_nas_host
+        self.mock_find = self._patch(vmstore_nfs.utils,
+                                     'find_backend_config_by_nas_host',
+                                     return_value=None)
+
+    @staticmethod
+    def _snapshot(provider_location):
+        snapshot = mock.MagicMock()
+        snapshot.__getitem__.side_effect = {'name': 'snapshot-1'}.get
+        snapshot.volume.provider_location = provider_location
+        return snapshot
+
+    def _source(self, provider_location):
+        return self.driver._get_source_backend_info(
+            self._snapshot(provider_location))
+
+    def test_parse_provider_location(self):
+        parse = self.driver._parse_provider_location
+        for location, expected in (
+                ('192.168.1.1:/tintri/share', ('192.168.1.1', '/tintri/share')),
+                ('vmstore.example.com:/tintri/a:b',
+                 ('vmstore.example.com', '/tintri/a:b')),
+                ('[2001:db8::10]:/tintri/share', ('[2001:db8::10]', '/tintri/share')),
+                ('[fe80::1%eth0]:/share', ('[fe80::1%eth0]', '/share')),
+                ('2001:db8::10:/tintri/share', ('2001:db8::10', '/tintri/share')),
+                ('host:/', ('host', '/'))):
+            self.assertEqual(expected, parse(location), location)
+        for location in (None, '', 'host', 'host:share', ':/share',
+                         '[2001:db8::10:/share', '2001:db8::10]:/share'):
+            self.assertEqual((None, None), parse(location), location)
+
+    def test_same_nas_host_is_this_backend(self):
+        self.assertEqual((None, None),
+                         self._source('192.168.1.1:/tintri/test_share'))
+        self.mock_find.assert_not_called()
+
+    def test_other_nas_host_with_a_section_is_cross_backend(self):
+        self.mock_find.return_value = mock.sentinel.config
+
+        result = self._source('192.168.1.2:/tintri/other_share')
+
+        self.assertEqual(
+            (mock.sentinel.config, '192.168.1.2:/tintri/other_share'), result)
+        self.mock_find.assert_called_once_with('192.168.1.2')
+
+    def test_other_nas_host_without_a_section_warns_and_uses_this_one(self):
+        with mock.patch.object(vmstore_nfs, 'LOG') as mock_log:
+            result = self._source('192.168.1.2:/tintri/other_share')
+
+        self.assertEqual((None, None), result)
+        mock_log.warning.assert_called_once()
+        mock_log.error.assert_not_called()
+
+    def test_bracketed_ipv6_same_nas_host_is_this_backend(self):
+        self.driver.nas_host = '[2001:db8::10]'
+
+        self.assertEqual((None, None),
+                         self._source('[2001:db8::10]:/tintri/test_share'))
+        self.mock_find.assert_not_called()
+
+    def test_ipv6_other_nas_host_is_looked_up_whole(self):
+        self.mock_find.return_value = mock.sentinel.config
+        for location, host in (('[2001:db8::20]:/tintri/other', '[2001:db8::20]'),
+                               ('2001:db8::20:/tintri/other', '2001:db8::20')):
+            self.mock_find.reset_mock()
+
+            result = self._source(location)
+
+            self.assertEqual((mock.sentinel.config, location), result)
+            self.mock_find.assert_called_once_with(host)
+
+    def test_missing_enabled_backends_is_no_other_section(self):
+        """Single-backend configuration: no TypeError, this backend."""
+        self.mock_find.side_effect = self.real_find
+        self.override_config('enabled_backends', None)
+
+        with mock.patch.object(vmstore_nfs, 'LOG') as mock_log:
+            result = self._source('192.168.1.2:/tintri/other_share')
+
+        self.assertEqual((None, None), result)
+        mock_log.warning.assert_called_once()
+
+    def test_unparseable_provider_location_warns_and_uses_this_one(self):
+        for location in ('192.168.1.2', '[2001:db8::20:/tintri/other'):
+            with mock.patch.object(vmstore_nfs, 'LOG') as mock_log:
+                result = self._source(location)
+
+            self.assertEqual((None, None), result, location)
+            mock_log.warning.assert_called_once()
+            mock_log.error.assert_not_called()
+        self.mock_find.assert_not_called()
+
+
 class VmstoreNfsDriverTempCloneCleanupTestCase(_ExtendTestBase):
     """A failed create never leaves its temporary clone directory (VMTS-225).
 
