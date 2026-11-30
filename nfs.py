@@ -127,7 +127,8 @@ class VmstoreNfsDriver(nfs.NfsDriver):
                     volume size before a new attach. See docs/adr/0004.
                  - [VMTS-252]: Detached extend no longer trusts the recorded
                     format, which is qcow2 for volumes created from an
-                    image; copy_image_to_volume now records raw.
+                    image on a backend with vmstore_qcow2_volumes on;
+                    copy_image_to_volume now records raw.
                  - [VMTS-225]: A failed volume-from-snapshot or clone no
                     longer leaves its temporary clone directory on the
                     array, where it counted as a clone reference and blocked
@@ -188,6 +189,14 @@ class VmstoreNfsDriver(nfs.NfsDriver):
                     RevertToSnapshotMixin, which needs a snapshot info file
                     VMstore volumes never have and left every revert in
                     error.
+                 - [VME-37]: New volumes are always raw files recorded
+                    raw: vmstore_qcow2_volumes is ignored (from 3.0.12 rc2),
+                    with one warning per backend, and the pool capability
+                    vmstore_qcow2_volumes is always False. Existing qcow2
+                    volumes keep their per-volume handling (extend, attach,
+                    migrate and revert refusal). Clones and volumes from
+                    snapshots are still array copies of their source file.
+                    See docs/adr/0005, step 3.
 
     """
 
@@ -210,6 +219,9 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         # Volume id -> time of the last hypervisor refresh after a failed
         # virtual disk lookup; see _refresh_after_failed_lookup.
         self._lookup_refreshes = {}
+        # Whether this backend has logged that vmstore_qcow2_volumes is
+        # ignored; see _warn_if_qcow2_volumes.
+        self._qcow2_option_warned = False
         super().__init__(*args, **kwargs)
         if not self.configuration:
             code = 'ENODATA'
@@ -470,17 +482,23 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         self._ensure_shares_mounted()
 
     def _warn_if_qcow2_volumes(self) -> None:
-        """Warn that vmstore_qcow2_volumes is deprecated (VME-33).
+        """Warn once per backend that vmstore_qcow2_volumes is ignored.
 
-        3.0.12 still honours it, because deployments switch their backends
-        to raw during an upgrade, not before. See docs/adr/0005.
+        Deprecated in 3.0.12 (VME-33) and ignored from 3.0.12 rc2 (VME-37):
+        _do_create_volume makes every new volume a raw file. Called at setup
+        and on every create, so a backend logs it once even if its setup
+        did not run. oslo.config logs its own deprecation notice whenever
+        the option is present, even when it is False. See docs/adr/0005.
         """
-        if self.configuration.vmstore_qcow2_volumes is not True:
+        if (self._qcow2_option_warned
+                or self.configuration.vmstore_qcow2_volumes is not True):
             return
-        LOG.warning('vmstore_qcow2_volumes = True is deprecated and will be '
-                    'removed: backend %(backend)s creates new volumes as '
-                    'qcow2 files. Set it to False to create raw volumes; '
-                    'existing qcow2 volumes keep working.',
+        self._qcow2_option_warned = True
+        LOG.warning('vmstore_qcow2_volumes = True is deprecated and ignored: '
+                    'backend %(backend)s creates new volumes as raw files. '
+                    'Remove the option from the backend section on every '
+                    'cinder-volume host serving it; existing qcow2 volumes '
+                    'keep their format.',
                     {'backend': self.configuration.safe_get(
                         'volume_backend_name')})
 
@@ -1013,10 +1031,11 @@ class VmstoreNfsDriver(nfs.NfsDriver):
             'multiattach': False,
             'QoS_support': False,
             'online_extend_support': True,
-            # Format new volumes get here; migrate_volume on another backend
-            # reads it to decide whether a raw file may be byte-copied.
-            'vmstore_qcow2_volumes':
-                self.configuration.vmstore_qcow2_volumes is True,
+            # Format new volumes get here: always raw (VME-37), whatever
+            # vmstore_qcow2_volumes says. migrate_volume on a 3.0.12 source
+            # refuses to byte-copy a raw volume to a destination that does
+            # not report False, so keep reporting it after the option goes.
+            'vmstore_qcow2_volumes': False,
             'consistencygroup_support': False,
             'consistent_group_snapshot_enabled': False,
         }
@@ -1060,6 +1079,39 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         self._do_create_volume(volume)
         self.refresh_hypervisor(volume)
         return {'provider_location': volume.provider_location}
+
+    def _do_create_volume(self, volume: objects.Volume) -> None:
+        """Create a new volume file, always raw (VME-37, ADR-0005 step 3).
+
+        Replaces RemoteFSDriver._do_create_volume, which creates a qcow2
+        file when vmstore_qcow2_volumes is True and then leaves self.format
+        at 'qcow2', instance state that every later record on the backend
+        used. Here the option is ignored, with one warning per backend, and
+        the rest is Cinder's raw branch: a sparse file with
+        vmstore_sparsed_volumes, a regular one otherwise, the file
+        permissions, then the format record saved as admin. self.format is
+        never changed.
+
+        Encrypted volumes keep Cinder's encrypted branch, which never read
+        the option.
+
+        :param volume: volume reference
+        """
+        self._warn_if_qcow2_volumes()
+        if volume.encryption_key_id is not None:
+            super()._do_create_volume(volume)
+            return
+
+        volume_path = self.local_path(volume)
+        if getattr(self.configuration,
+                   self.driver_prefix + '_sparsed_volumes', False):
+            self._create_sparsed_file(volume_path, volume.size)
+        else:
+            self._create_regular_file(volume_path, volume.size)
+        self._set_rw_permissions(volume_path)
+        # Saved as admin, as Cinder does: a non-admin save fails here when
+        # the volume is being created from an image.
+        self._set_volume_format(volume, 'raw')
 
     def delete_volume(self, volume):
         """Deletes a logical volume."""
@@ -1397,8 +1449,9 @@ class VmstoreNfsDriver(nfs.NfsDriver):
                  volume.id, image_id)
         super().copy_image_to_volume(
             context, volume, image_service, image_id, disable_sparse)
-        # fetch_to_raw replaced the file _do_create_volume made, which
-        # recorded qcow2, with a raw one (VMTS-252).
+        # fetch_to_raw replaced the file _do_create_volume made with a raw
+        # one. When vmstore_qcow2_volumes was True, drivers before 3.0.11
+        # (3.0.9.1 excepted) left the qcow2 record of that file (VMTS-252).
         self._set_volume_format(volume, 'raw')
 
     @staticmethod
@@ -1421,8 +1474,9 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         As in 3.0.11: the array copies the source file as is, so a raw
         source gives a raw volume, and the record keeps a guest-written
         qcow2 header in the copy from being treated as qcow2. A recorded
-        qcow2 is not inherited: volumes created from an image before 3.0.11
-        record qcow2 for a raw file. The source's record is read with an
+        qcow2 is not inherited: when vmstore_qcow2_volumes was True, drivers
+        before 3.0.11 (3.0.9.1 excepted) recorded qcow2 for a volume created
+        from an image, whose file is raw. The source's record is read with an
         admin context (_recorded_format), so this also works for requests
         from non-admin users, where 3.0.11 saw no record.
 
@@ -2021,8 +2075,10 @@ class VmstoreNfsDriver(nfs.NfsDriver):
 
         Replaces the parent NfsDriver.extend_volume, which passes
         admin_metadata['format'] to qemu-img resize. That is qcow2 for a
-        volume created from an image, whose file is raw, so the resize
-        failed (VMTS-252). No VM holds the file, so qcow2 is resized here.
+        volume created from an image on a backend with vmstore_qcow2_volumes
+        on (drivers before 3.0.11, 3.0.9.1 excepted), whose file is raw, so
+        the resize failed (VMTS-252). No VM holds the file, so qcow2 is
+        resized here.
 
         :param volume: volume reference
         :param new_size: new size in GiB
@@ -2111,10 +2167,11 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         (admin_metadata['format']) or the format Nova opened the file with
         (the connection_info of an attached attachment) says raw.
 
-        A recorded qcow2 is not trusted: _do_create_volume records qcow2
-        before copy_image_to_volume replaces the file of a volume created
-        from an image with a raw one, and volumes created before 3.0.11
-        still carry that record (VMTS-252).
+        A recorded qcow2 is not trusted: when vmstore_qcow2_volumes was
+        True, drivers before 3.0.11 (3.0.9.1 excepted) recorded qcow2 for a
+        volume created from an image, whose file copy_image_to_volume had
+        replaced with a raw one, and those volumes still carry that record
+        (VMTS-252). It is never rewritten.
 
         :param volume: volume reference
         :param probed_format: format reported by qemu-img info

@@ -151,8 +151,9 @@ DATA=$(cli "openstack volume create --image $IMAGE_ID --size 1 --type $VOLUME_TY
 FILL=$(cli "openstack volume create --size 1 --type $VOLUME_TYPE $PREFIX-filled -f value -c id" | tail -1)
 for v in $BOOT $DATA $FILL; do s=$(wait_vol "$v"); echo "  $v: $s"; [ "$s" = available ] || { echo "volume $v not available"; exit 2; }; done
 
-# An empty volume is created in the backend's format (vmstore_qcow2_volumes): R2 fills and
-# checks it in that format, so it covers qcow2 backends and raw ones.
+# An empty volume is raw with 3.0.12, which ignores vmstore_qcow2_volumes (VME-37), and qcow2
+# with an older driver while the option is on: R2 fills and checks it in the format it has,
+# so it covers both.
 FMT=$(finfo "$FILL" | cut -d' ' -f1)
 case "$FMT" in raw | qcow2) ;; *) echo "  $FILL file is $FMT, expected raw or qcow2"; exit 2 ;; esac
 P=$(fpath "$FILL"); echo "### $(ts) fill $FILL ($FMT file) with pattern 0x5a"

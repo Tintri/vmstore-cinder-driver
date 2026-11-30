@@ -28,8 +28,8 @@ report failures. This script runs the same steps and writes the same table.
 | --- | --- |
 | `./run.sh <lab.env>` | One host: Platform9 steps 1 to 19 |
 | `./run.sh --two-host <lab.env>` | Two hosts: volume migrate to the other cinder-volume host, then move the VM (T1 to T9). `LIVE=1` live migrates instead of the cold migration in T5 |
-| `./run.sh --flip-phase create <lab.env>` | Flip test, part 1 (option on): VM, boot volume and an empty qcow2 volume, kept |
-| `./run.sh --flip-phase after <lab.env>` | Flip test, part 2, after the backend was switched to off and restarted: F1 to F9 on the old volumes, then cleanup |
+| `./run.sh --flip-phase create <lab.env>` | Flip test, part 1 (option on, with a driver before 3.0.12 such as 3.0.9): VM, boot volume and an empty qcow2 volume, kept |
+| `./run.sh --flip-phase after <lab.env>` | Flip test, part 2, after the switch to raw volumes (the option off, or 3.0.12 or later deployed, which ignores it) and a restart: F1 to F9 on the old volumes, then cleanup |
 | `./run.sh --flip-phase check <lab.env>` | After the switch, instead of `after`: K1 to K15 on the kept volumes while their records are still what phase create left; keeps everything, so it can run again after a driver swap or an upgrade |
 | `./run.sh --flip-phase cleanup <lab.env>` | Deletes what phase create and the checks kept |
 
@@ -78,11 +78,11 @@ holding a data pattern (written with `qemu-io` on the cinder-volume host, right 
 creation). Each check uses one spare of each kind.
 
 Out-of-sync check (phase check): what works while volumes created before the switch keep the
-records they were created with (with drivers before 3.0.12, image volumes are raw files
-recorded qcow2), for example between a driver swap or a PCD upgrade and Platform9's database
-fix. Rows `K<n>`, `K<n>b` and `K<n>c` show the boot volume, the data volume from an image and
-the empty volume. K1 VM running at the start, K2 stop / start, K3 soft reboot, K4 hard
-reboot; with `DST_COMPUTE_ID`: K5 cold migrate the VM to the other host (live with
+records they were created with (with the option on, drivers before 3.0.11, 3.0.9.1 excepted,
+recorded image volumes as qcow2 although their files are raw), for example between a driver
+swap or a PCD upgrade and Platform9's database fix. Rows `K<n>`, `K<n>b` and `K<n>c` show the
+boot volume, the data volume from an image and the empty volume. K1 VM running at the start,
+K2 stop / start, K3 soft reboot, K4 hard reboot; with `DST_COMPUTE_ID`: K5 cold migrate the VM to the other host (live with
 `LIVE=1`), K6 hard reboot there, K7 resize (1 to 2 vCPUs, or back), K8 cold migrate back;
 K9 extend a spare image volume detached (+1 GB); with two `VOLUME_HOSTS`: K10 move a spare
 empty volume to the other cinder-volume host and check its data, K11 attach it and hard
@@ -99,6 +99,7 @@ probes the file format (Platform9's PCD-4550 patch, in Aug releases).
 | Result | Rule | Counts as |
 | --- | --- | --- |
 | match | file, record (or none) and libvirt (or not attached) agree, and after an extend or a "+1 GB" create the disk has the Cinder size | PASS |
+| unexpected format | a new empty volume (rows 1, C1, F9, K15) is not in the format the driver and option give: raw with 3.0.12 and later whatever the option says (VME-37), qcow2 with an older driver and the option on, raw with the option off. Not checked when the driver version or the option cannot be read, or hosts disagree on an older driver | FAIL |
 | record drift | a record exists and differs from the real file | FAIL |
 | libvirt mismatch | libvirt opens the volume with a type other than the real file | FAIL |
 | silent failure | the operation succeeded but the disk's virtual size is not the Cinder size | FAIL |
@@ -117,8 +118,10 @@ From the code, not measured. The run history below records what was measured.
 | --- | --- |
 | 3.0.9, on | 2 record drift (image volume: raw file recorded qcow2); 3 and 7 failed (`Image is not in qcow2 format`); 18 record drift (libvirt still raw: the Nova patch probes the file); 14 n/a; the rest match. Clones and volumes from snapshots (5, 6) have no record |
 | 3.0.9, off | every row match except 14 n/a |
-| 3.0.11, on | 2, 3, 7 and 18 match (image volumes recorded raw); 14 extends in use |
-| 3.0.12, on or off | every row match; T3 and T7 are the volume migration cases VME-29 fixes |
+| 3.0.11, on | 2, 3, 7 and 18 match (image volumes recorded raw); 14 n/a (online extend arrives in 3.0.12) |
+| 3.0.12-rc1, on | 1 unexpected format: the empty volume is qcow2, recorded qcow2 (rc1 still honoured the option but reports 3.0.12); every other row match |
+| 3.0.12-rc2 and later, on, off or unset | every row match; 1 is a raw file recorded raw whatever the option says (VME-37 acceptance: run it with the option on); 14 extends in use; T3 and T7 are the volume migration cases VME-29 fixes |
+| Flip test: create with 3.0.9 and the option on, then 3.0.12-rc2 or later (option on or off) | C1 and C3 qcow2 recorded qcow2; C2, C4, C5 record drift (raw files recorded qcow2); after the switch F9 and K15 are raw files recorded raw; the old qcow2 volume and its clone (F5) and volume from snapshot (F6) stay qcow2 with no record on the copies; the image volumes keep their record drift until Platform9's database fix |
 
 ## Prerequisites
 
@@ -133,8 +136,9 @@ From the code, not measured. The run history below records what was measured.
 
 The precheck prints, for every host in `LOG_SSH`, the effective `vmstore_qcow2_volumes` for the
 backend (read from the config directory in the order cinder-volume reads it; nothing else is
-read) and the driver version from the last start line in the log. The same values head
-`matrix.md`. Hosts that disagree are reported.
+read) and the driver version from the last start line in the log, then the format new empty
+volumes must have (`new empty volumes must be: raw` with 3.0.12 and later). The same values
+head `matrix.md`. Hosts that disagree are reported.
 
 ## Run
 
@@ -145,30 +149,41 @@ PCD_RELEASE="Aug P2" ./run.sh my-lab.env            # one host, about 30 minutes
 ./run.sh --two-host my-lab.env                      # two hosts, about 30 minutes
 ```
 
-Flip test (the option must be on for phase create, off for phase after; `FORCE=1` overrides):
+Flip test. Phase create needs the option on and a driver that still creates qcow2 volumes,
+that is a driver before 3.0.12 (3.0.9 in the full suite): 3.0.12 creates raw volumes whatever
+the option says, so phase create refuses to start with it. Phases after and check need the
+backend to create raw volumes: the option off, or 3.0.12 or later deployed (it ignores the
+option, so it may stay on, as after an upgrade that leaves the blueprint unchanged). `FORCE=1`
+overrides both checks.
 
 ```bash
+../driver-swap/swap.sh deploy my-lab.env v3.0.9 <host> ...       # every host serving the backend, option on
 ./run.sh --flip-phase create my-lab.env
-../driver-swap/swap.sh option my-lab.env <host> <backend section> false --file <config file>   # every host serving the backend
+../driver-swap/swap.sh deploy my-lab.env <3.0.12 ref> <host> ... # or switch the option off instead
 ./run.sh --flip-phase after my-lab.env
-../driver-swap/swap.sh option-rollback my-lab.env <host>                                     # every host changed
+../driver-swap/swap.sh rollback my-lab.env <host> ...            # back to the pre-test driver
 ```
 
-On PCD the option can only be changed through the cluster blueprint (a hand edit of
-`cinder.conf` is rewritten within seconds); see `driver-swap.md`.
+To switch a backend to raw volumes for good, remove the `vmstore_qcow2_volumes` line (leave it
+unset rather than `false`) on every cinder-volume host serving the backend and restart
+cinder-volume. On PCD change it in the cluster blueprint: a hand edit of `cinder.conf` is
+rewritten within seconds (see `driver-swap.md`). oslo.config logs its own deprecation notice
+whenever the option is present, even when it is false; the driver's warning appears only when
+it is true, and from 3.0.12 says that it is ignored.
 
 Out-of-sync check instead of phase after (two-host lab.env for K5 to K8 and K10 to K12):
 
 ```bash
-./run.sh --flip-phase create my-lab.env                        # option on
-# switch the option off, then as often as needed (after a driver swap, an upgrade):
+./run.sh --flip-phase create my-lab.env                        # option on, driver before 3.0.12
+# deploy 3.0.12 or switch the option off, then as often as needed (after a driver swap, an upgrade):
 LABEL="3.0.9, records as created" ./run.sh --flip-phase check my-lab.env
 ./run.sh --flip-phase cleanup my-lab.env
 ```
 
 Phase create keeps its objects and writes a state file under `${TMPDIR:-/tmp}/<PREFIX>-flip/`;
-use the same `PREFIX` and `TMPDIR` for phase after. If phase after finds the option still on,
-it stops without deleting anything, so the flip can be done and phase after rerun.
+use the same `PREFIX` and `TMPDIR` for phase after. If phase after finds that new volumes would
+still be qcow2 (the option on with a driver before 3.0.12), it stops without deleting anything,
+so the switch can be done and phase after rerun.
 
 Output: the run log and `matrix.md` in the output directory (path printed at the end). Send
 `matrix.md` to Platform9 as it is. Do not commit run outputs to this repository.
@@ -215,7 +230,9 @@ on the workstation.
 | T9 `flavor still ...` | The resize did not apply. Check that SRC has capacity for 2 vCPUs. |
 | T3 `migration error` | `VOLUME_HOSTS` must be cinder-volume host names serving the same backend, both up. |
 | libvirt column `unchecked` | No `SRC_COMPUTE_SSH` / `DST_COMPUTE_SSH`, or the VM runs on a host not in the env file. |
-| precheck: hosts disagree on `vmstore_qcow2_volumes` | Finish or roll back the option change on every host serving the backend first. |
+| precheck: hosts disagree on `vmstore_qcow2_volumes` | Finish or roll back the option change on every host serving the backend first. With 3.0.12 on every host it does not matter: the option is ignored. |
+| row 1, C1, F9 or K15 `unexpected format` | The new empty volume is not in the format the driver and option give. With 3.0.12 it is a qcow2 file: a host serving the backend runs a build that still honours the option (3.0.12-rc1 also reports 3.0.12, or an older driver); check every host with `swap.sh status`. |
+| phase create: `needs a driver before 3.0.12` | 3.0.12 creates raw volumes whatever the option says. Deploy 3.0.9 (or another driver before 3.0.12) on every host serving the backend for phase create, then the driver under test. |
 
 ## Run history
 

@@ -343,7 +343,6 @@ vmstore_rest_address = vmstore-mock
 vmstore_rest_port = 8080
 vmstore_rest_protocol = http
 volume_backend_name = vmstore
-vmstore_qcow2_volumes = False
 ```
 
 ### Running the suite
@@ -447,7 +446,6 @@ vmstore_user = admin
 vmstore_password = <password>
 vmstore_rest_address = <VMstoreAdminIP>
 volume_backend_name = vmstore
-vmstore_qcow2_volumes = False
 ```
 
 ```bash
