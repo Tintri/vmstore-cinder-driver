@@ -65,7 +65,7 @@ volume_backend_name = vmstore
 |`vmstore_rest_read_timeout`|Float|`300`|no|Specifies the time limit (in seconds) for Vmstore REST API interface to send a response.|
 |`vmstore_rest_backoff_factor`|Float|`1`|no|Specifies the backoff factor to apply between connection attempts to Vmstore REST API interface.|
 |`vmstore_rest_retry_count`|Int|`5`|no|Specifies the number of times to repeat Vmstore REST API calls in case of connection errors or retriable errors.|
-|`vmstore_refresh_retry_count`|Int|`1`|no|Specifies the number of times to repeat Vmstore RESTful API call to cinder/host/refresh in case of connection errors or Vmstore appliance retriable errors.|
+|`vmstore_refresh_retry_count`|Int|`1`|no|Number of extra attempts for the hypervisor refresh request (cinder/host/refresh) when it gets no answer (connection error or connect timeout), HTTP 429 (VMstore's refresh queue is full) or a 5xx answer. Other errors and read timeouts are not retried. 0 or a negative value: one attempt.|
 |`vmstore_qcow2_volumes`|Boolean|`False`|no|**Deprecated since 3.0.12 and ignored from 3.0.12 (rc2 and later): remove the line, leave it unset.** New volumes are always raw; `True` only logs a warning. Before 3.0.12 it created new volumes as qcow2 files. See [Volume format: raw](#volume-format-raw).|
 |`vmstore_mount_point_base`|String|`$state_path/mnt`|no|Base directory containing NFS share mount points.|
 |`vmstore_sparsed_volumes`|Boolean|`True`|no|Defines whether the volumes need to be thin-provisioned.|

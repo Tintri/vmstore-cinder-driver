@@ -18,6 +18,7 @@ from unittest import mock
 
 from cinder.tests.unit import test
 from cinder.tests.unit.volume.drivers.vmstore import set_vmstore_overrides
+from cinder.volume.drivers.vmstore import api
 from cinder.volume.drivers.vmstore import utils
 
 UTILS_MODULE = 'cinder.volume.drivers.vmstore.utils'
@@ -241,3 +242,126 @@ class EnsureKeystoneOptsTestCase(test.TestCase):
         utils._ensure_keystone_opts()
 
         mock_conf.register_opt.assert_not_called()
+
+
+class WaitForTaskCompletionTestCase(test.TestCase):
+    """A VMstore task counts only if it ended in SUCCESS (VME-48).
+
+    The tasks are shaped as GET task/<id> returns them (v310 Task): 'state'
+    QUEUED, RUNNING or CANCEL_PENDING while the task runs, SUCCESS, FAILED
+    or CANCELLED once it has ended, with 'jobDone' true; 'error' and
+    'progressDescription' describe a failure.
+    """
+
+    def setUp(self):
+        set_vmstore_overrides()
+        super(WaitForTaskCompletionTestCase, self).setUp()
+        self.proxy = mock.Mock()
+        self.clock = 0.0
+
+        def sleep(seconds):
+            self.clock += seconds
+        patcher = mock.patch.object(utils, 'time')
+        self.mock_time = patcher.start()
+        self.addCleanup(patcher.stop)
+        self.mock_time.monotonic.side_effect = lambda: self.clock
+        self.mock_time.sleep.side_effect = sleep
+
+    @staticmethod
+    def _task(state, **fields):
+        task = {'uuid': {'uuid': 'task-1'}, 'state': state,
+                'jobDone': state in ('SUCCESS', 'FAILED', 'CANCELLED')}
+        task.update(fields)
+        return task
+
+    def _wait(self, *answers):
+        self.proxy.tasks.getTaskById.side_effect = list(answers)
+        return utils.wait_for_task_completion(self.proxy, 'task-1',
+                                              timeout=60, poll_interval=5)
+
+    def _wait_raises(self, code, *answers):
+        error = self.assertRaises(api.VmstoreException, self._wait, *answers)
+        self.assertEqual(code, error.code)
+        self.assertIn('task-1', str(error))
+        return error
+
+    def test_task_succeeds(self):
+        done = self._task('SUCCESS', progressPercent=100.0)
+
+        self._wait(self._task('QUEUED'), self._task('RUNNING'), done)
+
+        self.proxy.tasks.getTaskById.assert_has_calls(
+            [mock.call('task-1')] * 3)
+        self.assertEqual([mock.call(5)] * 2,
+                         self.mock_time.sleep.call_args_list)
+
+    def test_task_ended_failed_raises_with_vmstore_reason(self):
+        failed = self._task(
+            'FAILED', progressError=True,
+            progressDescription='Remote clone setup task has failed.',
+            error={'title': 'Replication failed',
+                   'message': 'Replication failed',
+                   'causeDetails': 'destination unreachable'})
+
+        error = self._wait_raises('TaskFailed', self._task('RUNNING'), failed)
+
+        for text in ('FAILED', 'Replication failed', 'destination unreachable',
+                     'Remote clone setup task has failed.'):
+            self.assertIn(text, str(error))
+
+    def test_task_ended_failed_without_error_field_raises(self):
+        """The remote clone workflow may record its reason only as status."""
+        self._wait_raises('TaskFailed', self._task('FAILED'))
+
+    def test_task_cancelled_raises(self):
+        self._wait_raises('TaskFailed', self._task('CANCEL_PENDING'),
+                          self._task('CANCELLED'))
+
+    def test_success_reporting_an_error_raises(self):
+        self._wait_raises('TaskFailed', self._task(
+            'SUCCESS', error={'message': 'partial copy'}))
+
+    def test_ended_without_state_raises(self):
+        self._wait_raises('TaskFailed', {'jobDone': True})
+
+    def test_task_unreadable_at_start_raises(self):
+        """The proxy has retried the GET already; give up, say why."""
+        error = self._wait_raises('TaskUnreadable', api.VmstoreException(
+            code='RESOURCE_NOT_FOUND', message='Task not found'))
+
+        self.assertIn('Task not found', str(error))
+        self.proxy.tasks.getTaskById.assert_called_once_with('task-1')
+
+    def test_task_empty_answer_at_start_raises(self):
+        """Returned False before, which the caller took as success."""
+        self._wait_raises('TaskUnreadable', None)
+
+    def test_task_unreadable_midway_raises(self):
+        self._wait_raises('TaskUnreadable', self._task('RUNNING'),
+                          api.VmstoreException(code='ERR_API',
+                                               message='connection reset'))
+
+    def test_task_answer_without_state_midway_raises(self):
+        self._wait_raises('TaskUnreadable', self._task('RUNNING'), {})
+
+    def test_timeout_raises(self):
+        self.proxy.tasks.getTaskById.side_effect = (
+            lambda task_id: self._task('RUNNING'))
+
+        error = self.assertRaises(api.VmstoreException,
+                                  utils.wait_for_task_completion,
+                                  self.proxy, 'task-1', timeout=60,
+                                  poll_interval=5)
+
+        self.assertEqual('TaskTimeout', error.code)
+        self.assertIn('RUNNING', str(error))
+        self.assertEqual(60, self.clock)
+        self.assertEqual(13, self.proxy.tasks.getTaskById.call_count)
+
+    def test_no_task_id_raises(self):
+        error = self.assertRaises(api.VmstoreException,
+                                  utils.wait_for_task_completion,
+                                  self.proxy, None)
+
+        self.assertEqual('TaskUnreadable', error.code)
+        self.proxy.tasks.getTaskById.assert_not_called()

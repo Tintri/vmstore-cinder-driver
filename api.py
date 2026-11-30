@@ -78,6 +78,8 @@ class VmstoreException(exception.VolumeDriverException):
         message = ('%(causeDetails)s (source: %(source)s, '
                    'typeId: %(typeId)s, code: %(code)s)') % kwargs
         self.code = kwargs['code']
+        # VMstore's reason, for messages that quote it (VME-48).
+        self.cause_details = kwargs['causeDetails']
         del kwargs['causeDetails']
         super(VmstoreException, self).__init__(message)
 
@@ -183,9 +185,15 @@ class VmstoreVirtualDisks(VmstoreCollections):
 
 
 class VmstoreSnapshots(VmstoreCollections):
-    # ERR-API-3107: the snapshot is shared (clones, or a leftover clone
-    # directory, still use it). It cannot be deleted until they are gone,
-    # so retrying only delays the answer by about 30 s (VME-34).
+    # ERR-API-3107 is VMstore's DELETE_SNAPSHOT_FAILED: VMstore answers every
+    # refused snapshot delete, other than not found, with this code and puts
+    # the reason in causeDetails. For a shared snapshot (clones, or a
+    # leftover clone directory, still use it) the reason is "its live VM is
+    # still present", which is filesystem error 27035
+    # (CANNOT_DELETE_SHARED_SNAPSHOT_WITH_LIVE_FILE; the number itself is
+    # not in the answer), or "has younger or older siblings". It cannot be
+    # deleted until they are gone, so retrying only delays the answer by
+    # about 30 s (VME-34, VME-48).
     DELETE_NO_RETRY_CODES = ('RESOURCE_NOT_FOUND', 'ERR-API-3107')
 
     def __init__(self, proxy):
@@ -241,11 +249,12 @@ class VmstoreCinderRefresh(VmstoreCollections):
         self.subj = 'cinderRefresh'
 
     def create(self, payload=None):
-        """Fire hypervisor refresh. Raises immediately on any error.
+        """Ask VMstore to refresh the hypervisor.
 
-        Overrides base create() to use _execute_strict: the refresh endpoint
-        has distinct semantics — any failure must surface to the caller rather
-        than being swallowed by the standard retry-and-log loop.
+        Overrides base create() to use _execute_strict, which retries only
+        failures that another attempt can fix, with its own budget
+        (vmstore_refresh_retry_count), and then raises. The caller,
+        refresh_hypervisor, logs the failure and goes on.
         """
         LOG.debug('Create %s: %s', self.subj, payload)
         return self.proxy._execute_strict('post', self.root, payload)
@@ -379,27 +388,56 @@ class VmstoreProxy(object):
             message=_('All %s retries exhausted for %s') % (self.retries, info))
 
     def _execute_strict(self, method, path, payload=None):
-        """Execution for endpoints that must raise immediately on any error.
+        """Send a request with its own retry budget, refresh_retries.
 
-        Uses refresh_retries as the attempt budget but raises on the first
-        failure without logging-and-continuing. Intended for VmstoreCinderRefresh
-        where the caller needs to handle the error explicitly.
+        Used by VmstoreCinderRefresh. Up to refresh_retries more attempts
+        (vmstore_refresh_retry_count; a negative value means none), each
+        after delay() and update_host() as in _execute, when the request
+        gets no answer (a connection error or a connect timeout) or gets
+        HTTP 429 (VMstore's refresh queue is full) or a 5xx answer. Raised
+        at once: other 4xx answers, TLS errors, and a read timeout: VMstore
+        queues the refresh and answers at once, so a read timeout means it
+        has the request, and another attempt could wait
+        vmstore_rest_read_timeout again. A 401 logs in again and resends
+        once within the attempt, as _attempt does.
+
+        The error raised after the last attempt has the same form as with
+        one attempt: no answer raises RESOURCE_NOT_FOUND, an error answer
+        raises VMstore's error. Before VME-48 the first failure was raised
+        at once, so the option never added an attempt.
         """
-        last_error = None
-        for attempt in range(self.refresh_retries + 1):
-            if last_error:
-                self.delay(attempt)
+        attempts = max(self.refresh_retries, 0) + 1
+        info = '%s %s' % (method.upper(), self.url(path))
+        for attempt in range(1, attempts + 1):
+            if attempt > 1:
+                self.delay(attempt - 1)
                 self.update_host()
             try:
                 response = self._send_raw(method, path, payload)
+                if (response.status_code == requests.codes.unauthorized
+                        and self._auth()):
+                    response = self._send_raw(method, path, payload)
             except Exception as exc:
-                raise VmstoreException(str(exc), code='RESOURCE_NOT_FOUND')
-            content = self._parse_content(response)
-            if not response.ok:
-                raise VmstoreException(content)
-            return content
-        raise last_error or VmstoreException(
-            message=_('Strict execution exhausted retries without a response'))
+                error = VmstoreException(str(exc), code='RESOURCE_NOT_FOUND')
+                retriable = (
+                    isinstance(exc, requests.exceptions.ConnectionError)
+                    and not isinstance(exc, requests.exceptions.SSLError))
+            else:
+                if response.ok:
+                    return self._parse_content(response)
+                retriable = (
+                    response.status_code == requests.codes.too_many_requests
+                    or response.status_code >= requests.codes.server_error)
+                try:
+                    error = VmstoreException(self._parse_content(response))
+                except VmstoreException as parse_error:
+                    error = parse_error
+            if not retriable or attempt == attempts:
+                raise error
+            LOG.warning('%(info)s failed (attempt %(attempt)s of '
+                        '%(attempts)s), retrying: %(err)s',
+                        {'info': info, 'attempt': attempt,
+                         'attempts': attempts, 'err': error})
 
     def _attempt(self, method, path, payload=None):
         """Single attempt: send request, re-auth on 401, collect response."""
@@ -518,12 +556,13 @@ class VmstoreProxy(object):
                 and isinstance(content, dict)
                 and content.get('code') == 'RESOURCE_BUSY'):
             raise VmstoreException(content)
-        # Active-clone guard on snapshot delete
+        # Shared snapshot on delete: VMstore's text for filesystem error
+        # 27035, sent with ERR-API-3107 (see VmstoreSnapshots).
         if (isinstance(content, dict)
                 and 'live VM is still present' in (
                     content.get('causeDetails') or '')):
             LOG.info('VMstore refused to delete a snapshot that clones '
-                     'still use (ERR-API-3107)')
+                     'still use (ERR-API-3107, filesystem error 27035)')
         raise VmstoreException(content)
 
     def _next_link(self, content):
