@@ -98,7 +98,7 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         3.0.8 - Release version for April 2026
         3.0.9  - [VMS-4184]: Pass volume.id while querying virtual disk information. Also, populate
                     volumeId parameter in payload to /host/refresh API in refresh_hypervisor function.
-        3.0.10 - [VMS-4243]: (PCD-4852) Call extend_volume when creating a volume from a
+        3.0.10 - [VMS-4243]: Call extend_volume when creating a volume from a
                     snapshot or clone and specifying a larger size for the new volume.
                  [VMS-4180]: Added _get_capacity_info and _get_provisioned_capacity overrides to avoid
                     the expensive du traversal. Uses os.stat() per volume file instead.
@@ -154,11 +154,21 @@ class VmstoreNfsDriver(nfs.NfsDriver):
                     typed NotFound and is no longer retried.
                     create_snapshot records the VMstore snapshot UUID in
                     provider_id; delete uses it and falls back to the name
-                    for snapshots created by older drivers. A snapshot that
-                    volumes created from it still use (ERR-API-3107) is
-                    refused with SnapshotIsBusy and stays available, instead
+                    for snapshots created by older drivers. Every delete
+                    VMstore refuses with ERR-API-3107 is refused with
+                    SnapshotIsBusy and the snapshot stays available, instead
                     of being reported deleted while the VMstore snapshot
-                    stayed on the array; 3107 is no longer retried.
+                    stayed on the array; 3107 is no longer retried. That
+                    covers volumes created from the snapshot and filesystem
+                    error 27035 (a live file still shares the snapshot),
+                    which VMstore also answers with 3107. The SnapshotIsBusy
+                    message quotes VMstore's reason (for example "its live
+                    VM is still present" or "Filesystem is not running")
+                    and says to delete the volumes created from the
+                    snapshot or to retry later; the related log lines quote
+                    the reason too (VME-48). The message also names any
+                    leftover <snapshot>-vol-* clone directory on the share,
+                    which the driver never removes (VME-49).
                  - [VME-34]: A failed virtual disk lookup refreshes the
                     hypervisor for that volume at most once per
                     vmstore_refresh_cooldown seconds (default 600; 0 keeps
@@ -174,9 +184,13 @@ class VmstoreNfsDriver(nfs.NfsDriver):
                     Cinder only changes the volume's host, so a qcow2
                     volume keeps its format and record. Elsewhere a qcow2
                     file is refused instead of being cut by Cinder's
-                    generic byte copy, and a raw file is left to that copy
-                    only if the destination reports creating raw volumes
-                    (new pool capability vmstore_qcow2_volumes).
+                    generic byte copy, and a raw file is left to that copy.
+                    A VMstore destination must also report creating raw
+                    volumes (new pool capability vmstore_qcow2_volumes);
+                    other backends, such as Ceph or LVM, are not asked for
+                    it (VME-49). The generic copy is guarded by
+                    before_volume_copy: a source handled as qcow2, or a copy
+                    that changes encryption, is refused (VME-49 below).
                  - [VME-38]: delete_group_snapshot. A group snapshot whose
                     snapshots still have volumes created from them is
                     refused before any snapshot is touched: Cinder keeps it
@@ -193,14 +207,116 @@ class VmstoreNfsDriver(nfs.NfsDriver):
                     RevertToSnapshotMixin, which needs a snapshot info file
                     VMstore volumes never have and left every revert in
                     error.
-                 - [VME-37]: New volumes are always raw files recorded
-                    raw: vmstore_qcow2_volumes is ignored (from 3.0.12 rc2),
-                    with one warning per backend, and the pool capability
-                    vmstore_qcow2_volumes is always False. Existing qcow2
-                    volumes keep their per-volume handling (extend, attach,
-                    migrate and revert refusal). Clones and volumes from
-                    snapshots are still array copies of their source file.
-                    See docs/adr/0005, step 3.
+                 - [VME-37]: New non-encrypted volumes are always raw files
+                    recorded raw: vmstore_qcow2_volumes is ignored (from
+                    3.0.12 rc2), with one warning per backend, and the pool
+                    capability vmstore_qcow2_volumes is always False. A new
+                    encrypted volume starts as Cinder's small qcow2
+                    placeholder with LUKS inside, recorded raw; it is
+                    handled as raw, and the driver grows the file to the
+                    volume size before the first attach (VME-48 below).
+                    Existing qcow2 volumes keep their per-volume handling
+                    (extend, attach, migrate and revert refusal). Clones and
+                    volumes from snapshots are still array copies of their
+                    source file. See docs/adr/0005, step 3.
+                 - [VME-48]: Volume from snapshot on the same backend
+                    clones the VMstore snapshot recorded in provider_id at
+                    create, as delete does, instead of polling the snapshot
+                    list by name; snapshots created by drivers before
+                    3.0.12 are still found by name. If that VMstore
+                    snapshot is gone, the error names it and the Cinder
+                    snapshot; the driver does not look for another snapshot
+                    by name.
+                 - [VME-48]: Remote clone over a replication path
+                    (cross_backend_clone_use_repl_path) fails the create
+                    when the VMstore task ends FAILED or CANCELLED, reports
+                    an error, cannot be read or does not end in time.
+                    Before, any ended task counted as a success, and the
+                    file the array left was moved into the volume.
+                 - [VME-48]: Volume from snapshot: the source volume's
+                    provider_location is split at the first ':/', so an
+                    IPv6 nas_host stays whole. A missing or empty
+                    enabled_backends, or a listed section without options,
+                    no longer fails the create. A source host that matches
+                    no section is logged at WARNING and handled as this
+                    backend, as before.
+                 - [VME-48]: Encrypted volumes are handled as raw whatever
+                    their file probes as or their format record says.
+                    Cinder creates one as a small qcow2 placeholder with
+                    LUKS inside, recorded raw, and Nova reformats that file
+                    as raw LUKS on the first attach. The driver reports the
+                    volume to Nova as raw and grows the file to the volume
+                    size before the first attach, so the guest gets the
+                    full volume less the LUKS header. Extend, attached or
+                    not, grows the file with truncate. Revert to snapshot
+                    uses Cinder's generic copy, and so does migration to
+                    another share (guarded: see VME-29 and VME-49).
+                    3.0.9 and 3.0.11 reported the probed qcow2, which failed
+                    the first attach; the next attach gave the guest a disk
+                    of a few hundred KiB. With vmstore_qcow2_volumes on,
+                    drivers before 3.0.12 recorded qcow2 for every
+                    encrypted volume created after a qcow2 volume in the
+                    same cinder-volume process. Such a volume failed its
+                    first attach ("not in qcow2 format"), was extended with
+                    qemu-img resize, which needs the LUKS secret, was
+                    refused for migration to another share, and was refused
+                    for revert, which left it in error.
+                 - [VME-48]: vmstore_refresh_retry_count (default 1) works:
+                    the hypervisor refresh is sent again after no
+                    connection (refused, connect timeout), a dropped
+                    connection, a 5xx answer (VMstore answers a full
+                    refresh queue with HTTP 500 ERR-API-9926) or HTTP 429.
+                    Other 4xx answers, TLS errors and read timeouts are not
+                    retried. It never retried before.
+                 - [VME-49]: VMstore REST client: transport errors
+                    (connection refused, timeouts, dropped connections) are
+                    raised as VmstoreException with the codes
+                    CONNECTION_ERROR, CONNECTION_ABORTED, TIMEOUT and
+                    TRANSPORT_ERROR, never RESOURCE_NOT_FOUND. A volume
+                    delete whose snapshot sweep cannot reach VMstore logs it
+                    and deletes the file, as 3.0.9 did, instead of leaving
+                    the volume in error_deleting. A request is sent again
+                    only when it never reached VMstore (any method), or for
+                    GET and DELETE after a 5xx answer or a dropped
+                    connection. No 4xx answer is sent again (a 401 logs in
+                    again and resends once), nor a read timeout, and
+                    snapshot and clone POSTs (cinder/snapshot, cinder/clone,
+                    vm) are never sent again once they may have reached
+                    VMstore. vmstore_rest_retry_count and
+                    vmstore_refresh_retry_count have a minimum of 0.
+                 - [VME-49]: copy_image_to_encrypted_volume. An encrypted
+                    volume created from an image is written by qemu-img as
+                    a raw LUKS file of the volume size, encrypted with the
+                    volume's key, and recorded raw; Nova opens it as it is.
+                    Cinder's generic copy attached the file through
+                    os-brick's dm-crypt encryptor, which replaced it with a
+                    symlink, and the image was lost. qemu-img without the
+                    luks format is refused before the download. A volume
+                    from the image of an encrypted volume is copied as is
+                    and grown as raw (it failed in qemu-img resize). An
+                    encrypted volume never attached (still Cinder's qcow2
+                    placeholder) is refused for upload with the reason.
+                 - [VME-49]: Data-safety guards. delete_volume refuses with
+                    VolumeIsBusy while Cinder still has snapshots of the
+                    volume: a cascade delete that met a snapshot VMstore
+                    refused as busy deleted the volume and orphaned the
+                    snapshot. before_volume_copy refuses Cinder's generic
+                    migration copy of a file handled as qcow2, and of a copy
+                    that changes encryption (os-brick's LUKS encryptor
+                    replaces an NFS file with a symbolic link); the same
+                    encryption on both sides is a byte copy and is allowed.
+                    It also covers --force-host-copy and retypes that
+                    migrate, which skip migrate_volume. A backup of a volume
+                    file handled as qcow2 is refused in
+                    initialize_connection while the volume is backing-up.
+                    The migrate_volume and snapshot delete changes are in
+                    the VME-29 and VME-34 entries.
+                 - [VME-49]: Docs: the README, the rst, the option help and
+                    the ADRs describe encrypted volumes, the retry rules of
+                    vmstore_rest_retry_count and vmstore_refresh_retry_count
+                    and the migration checks. Keep Cinder's
+                    snapshot_same_host true (its default): cross-backend
+                    clone is not supported for production in 3.0.12.
 
     """
 
