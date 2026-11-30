@@ -946,6 +946,12 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         format: a qcow2 file recorded raw would be cut the same way, and a
         guest-written qcow2 header on a raw volume only costs a refusal.
 
+        An encrypted volume always goes to the generic copy, whatever its
+        header says (see _volume_file_format). Its only qcow2 file is the
+        small placeholder Cinder creates before the first attach, which
+        holds no guest data and is shorter than the volume size, so the
+        copy takes all of it.
+
         Defining this also replaces the NFS revert that some Cinder builds
         give NfsDriver (RevertToSnapshotMixin, PCD 2026.12). It reads a
         snapshot info file VMstore volumes never have, so every revert
@@ -957,10 +963,17 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         :param context: the request context
         :param volume: the volume to revert
         :param snapshot: its latest snapshot
-        :raises NotImplementedError: raw file, Cinder's generic revert runs
+        :raises NotImplementedError: raw file or encrypted volume, Cinder's
+                                     generic revert runs
         :raises VolumeDriverException: qcow2 or unreadable file, nothing
                                        changed
         """
+        if volume.encryption_key_id is not None:
+            LOG.info('Reverting encrypted volume %(vol)s to snapshot '
+                     '%(snap)s with Cinder\'s generic copy; its file is '
+                     'handled as raw.',
+                     {'vol': volume.id, 'snap': snapshot.id})
+            raise NotImplementedError()
         path = os.path.join(self._local_volume_dir(volume),
                             self.get_active_image_from_info(volume))
         try:
@@ -989,7 +1002,8 @@ class VmstoreNfsDriver(nfs.NfsDriver):
 
         Uses the same rule as extend: raw wins if the probe, the record or
         an attachment says raw (a guest can write a qcow2 header into a raw
-        volume, never the reverse). Any doubt refuses the move.
+        volume, never the reverse), and an encrypted volume is always raw.
+        Any doubt refuses the move.
 
         :param volume: volume reference
         :returns: 'raw' or the probed format
@@ -2193,21 +2207,34 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         replaced with a raw one, and those volumes still carry that record
         (VMTS-252). It is never rewritten.
 
-        Encrypted volumes follow the same rule. Cinder creates one as a
-        qcow2 file with LUKS inside (_create_encrypted_volume_file) and
-        records raw. On attach, Nova's cryptsetup isLuks check fails on that
-        file and Nova luksFormats it into a raw LUKS file of the file's
-        current size (lab, PCD 2026.12). So it is reported as raw, after
-        _reconcile_size_before_attach has grown the file to the volume
-        size; reporting the probed qcow2 failed that attach, and the next
-        attach gave the guest a disk of the small file's size. A raw LUKS
-        file probes raw: Cinder's qemu_img_info reports luks as raw.
+        An encrypted volume (encryption_key_id set) is raw whatever the
+        probe or the record says. Cinder creates one as a small qcow2 file
+        with LUKS inside (_create_encrypted_volume_file). On attach, Nova's
+        cryptsetup isLuks check fails on that file and Nova luksFormats it
+        into a raw LUKS file of the file's current size (lab, PCD 2026.12).
+        So it is reported as raw, after _reconcile_size_before_attach has
+        grown the file to the volume size; reporting the probed qcow2 failed
+        that attach, and the next attach gave the guest a disk of the small
+        file's size. The record cannot decide: when vmstore_qcow2_volumes
+        was True, drivers before 3.0.12 left self.format at qcow2 after a
+        qcow2 create, so later encrypted volumes were recorded qcow2. The
+        guest only writes ciphertext inside the LUKS payload, so it cannot
+        put a qcow2 header at the start of the file; the only qcow2 an
+        encrypted volume file can be is Cinder's placeholder, which Nova
+        replaces on first attach. A raw LUKS file probes raw: Cinder's
+        qemu_img_info reports luks as raw.
 
         :param volume: volume reference
         :param probed_format: format reported by qemu-img info
         :returns: the format to handle the file as
         """
         if probed_format == 'raw':
+            return 'raw'
+        if volume.encryption_key_id is not None:
+            LOG.info('Volume %(vol)s is encrypted and its file probes as '
+                     '%(fmt)s, the file Cinder creates before the first '
+                     'attach; handling it as raw.',
+                     {'vol': volume.id, 'fmt': probed_format})
             return 'raw'
         sources = {'recorded': self._recorded_format(volume)}
         for attachment in volume.volume_attachment or []:
@@ -2452,8 +2479,9 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         This happens when Nova skipped or failed the guest-side resize of an
         online extend (for example a qcow2 volume on a shut-off instance).
         It also happens on the first attach of every encrypted volume, whose
-        file Cinder creates small and records raw: growing it here means
-        Nova luksFormats a file of the volume size (see _volume_file_format).
+        file Cinder creates small and which is handled as raw whatever its
+        record says: growing it here (by file length) means Nova luksFormats
+        a file of the volume size (see _volume_file_format).
         It is only safe while no other consumer has the file open, so it is
         skipped if the volume has any attachment in the attached state.
 

@@ -2058,14 +2058,16 @@ class VmstoreNfsDriverRevertToSnapshotTestCase(_ExtendTestBase):
 
 
 class VmstoreNfsDriverEncryptedVolumeTestCase(_ExtendTestBase):
-    """Encrypted volumes follow the raw rules, as in rc1 (VME-48).
+    """Encrypted volumes are raw whatever their record says (VME-48).
 
     Cinder creates an encrypted volume as a small qcow2 file with LUKS
-    inside and records raw. On attach, Nova's cryptsetup isLuks check fails
-    on that file and Nova luksFormats it into a raw LUKS file of the file's
-    size (lab, PCD 2026.12). So the file is handled as raw: grown to the
-    volume size before attach, so that Nova formats a full-size file, and
-    grown with truncate on extend. A raw LUKS file probes raw.
+    inside. On attach, Nova's cryptsetup isLuks check fails on that file
+    and Nova luksFormats it into a raw LUKS file of the file's size (lab,
+    PCD 2026.12). So the file is handled as raw: grown to the volume size
+    before attach, so that Nova formats a full-size file, and grown with
+    truncate on extend. Cinder records raw for it, but drivers before
+    3.0.12 recorded qcow2 when vmstore_qcow2_volumes was True, so the
+    record does not decide. A raw LUKS file probes raw.
     """
 
     OTHER = '192.168.1.2:/tintri/other_share'
@@ -2118,26 +2120,40 @@ class VmstoreNfsDriverEncryptedVolumeTestCase(_ExtendTestBase):
         self.assertEqual('raw', self.driver._volume_file_format(
             self._encrypted(attachments=[]), 'luks'))
 
-    def test_key_does_not_change_the_answer(self):
-        """Same rule with and without encryption_key_id."""
+    def test_recorded_qcow2_probe_qcow2_is_raw(self):
+        """Older drivers recorded qcow2 with vmstore_qcow2_volumes on."""
+        self.mock_recorded_format.return_value = 'qcow2'
+
+        self.assertEqual('raw', self.driver._volume_file_format(
+            self._encrypted(attachments=[]), 'qcow2'))
+
+    def test_any_record_and_probe_is_raw(self):
+        """The key decides, whatever the record or the probe says."""
         for recorded in ('raw', 'qcow2', None):
             self.mock_recorded_format.return_value = recorded
-            for probed in ('raw', 'qcow2'):
-                self.assertEqual(
-                    self.driver._volume_file_format(
-                        self._volume(attachments=[]), probed),
-                    self.driver._volume_file_format(
-                        self._encrypted(attachments=[]), probed),
+            for probed in ('raw', 'qcow2', 'luks'):
+                self.assertEqual('raw', self.driver._volume_file_format(
+                    self._encrypted(attachments=[]), probed),
                     (recorded, probed))
 
     def test_unencrypted_recorded_raw_probe_qcow2_stays_raw(self):
         self.assertEqual('raw', self.driver._volume_file_format(
             self._volume(attachments=[]), 'qcow2'))
 
+    def test_unencrypted_recorded_qcow2_probe_qcow2_stays_qcow2(self):
+        for recorded in ('qcow2', None):
+            self.mock_recorded_format.return_value = recorded
+            self.assertEqual('qcow2', self.driver._volume_file_format(
+                self._volume(attachments=[]), 'qcow2'), recorded)
+
     # initialize_connection
 
-    def test_attach_grows_new_file_to_volume_size_and_reports_raw(self):
-        """Nova then luksFormats a 1G file, not a 2.3 MB one."""
+    def _assert_new_file_attaches_as_raw(self, recorded):
+        """Nova then luksFormats a 1G file, not a 2.3 MB one.
+
+        The qcow2 virtual size (1G) is not used: the file length is.
+        """
+        self.mock_recorded_format.return_value = recorded
         self.mock_qemu_img_info.return_value = _img_info('qcow2', 1)
         # attach check, locked re-check, grow, verify
         self.mock_raw_file_size.side_effect = [
@@ -2150,6 +2166,29 @@ class VmstoreNfsDriverEncryptedVolumeTestCase(_ExtendTestBase):
         self.mock_resize_image.assert_not_called()
         self.assertEqual('raw', info['data']['format'])
         self.assertTrue(info['data']['encrypted'])
+
+    def test_attach_grows_new_file_recorded_raw_and_reports_raw(self):
+        self._assert_new_file_attaches_as_raw('raw')
+
+    def test_attach_grows_new_file_recorded_qcow2_and_reports_raw(self):
+        """The case of a backend that ran with vmstore_qcow2_volumes on."""
+        self._assert_new_file_attaches_as_raw('qcow2')
+
+    def test_attach_grows_new_file_without_a_record_and_reports_raw(self):
+        self._assert_new_file_attaches_as_raw(None)
+
+    def test_unencrypted_qcow2_attach_is_unchanged(self):
+        """Reported qcow2, sized by its virtual size, not grown."""
+        self.mock_recorded_format.return_value = 'qcow2'
+        self.mock_qemu_img_info.return_value = _img_info('qcow2', 1)
+        self.mock_raw_file_size.return_value = self.NEW_FILE
+
+        info = self._connect(self._volume(size=1, attachments=[]))
+
+        self.driver._execute.assert_not_called()
+        self.mock_resize_image.assert_not_called()
+        self.assertEqual('qcow2', info['data']['format'])
+        self.assertFalse(info['data']['encrypted'])
 
     def test_attach_raw_luks_file_smaller_than_volume_is_grown(self):
         """A file Nova already formatted at its small size is grown too.
@@ -2221,6 +2260,21 @@ class VmstoreNfsDriverEncryptedVolumeTestCase(_ExtendTestBase):
             'truncate', '-s', '2G', self.path, run_as_root=True)
         self.mock_resize_image.assert_not_called()
 
+    def test_detached_extend_of_new_file_recorded_qcow2_is_grown_as_raw(
+            self):
+        """Not qemu-img resize, which needs the LUKS secret."""
+        self.mock_recorded_format.return_value = 'qcow2'
+        self.mock_qemu_img_info.return_value = _img_info('qcow2', 1)
+        self.mock_raw_file_size.side_effect = [self.NEW_FILE, 2 * units.Gi]
+        volume = self._encrypted(size=1, attach_status='detached',
+                                 attachments=[])
+
+        self.driver.extend_volume(volume, 2)
+
+        self.driver._execute.assert_called_once_with(
+            'truncate', '-s', '2G', self.path, run_as_root=True)
+        self.mock_resize_image.assert_not_called()
+
     def test_detached_extend_of_raw_luks_is_grown(self):
         self.mock_qemu_img_info.return_value = self._raw_luks_info()
         self.mock_raw_file_size.side_effect = [1 * units.Gi, 2 * units.Gi]
@@ -2259,6 +2313,22 @@ class VmstoreNfsDriverEncryptedVolumeTestCase(_ExtendTestBase):
         self.mock_get_server.assert_not_called()
         self.mock_resize_image.assert_not_called()
 
+    def test_attached_extend_of_file_recorded_qcow2_is_grown_as_raw(self):
+        """Even attached as qcow2 (3.0.11): raw path, no Nova check."""
+        self.mock_recorded_format.return_value = 'qcow2'
+        self.mock_qemu_img_info.return_value = _img_info('qcow2', 1)
+        self.mock_raw_file_size.side_effect = [self.NEW_FILE, 2 * units.Gi]
+        volume = self._encrypted(size=1, attachments=[_attachment(
+            connection_info={'driver_volume_type': 'nfs',
+                             'format': 'qcow2'})])
+
+        self.driver.extend_volume(volume, 2)
+
+        self.driver._execute.assert_called_once_with(
+            'truncate', '-s', '2G', self.path, run_as_root=True)
+        self.mock_get_server.assert_not_called()
+        self.mock_resize_image.assert_not_called()
+
     # migrate_volume, revert_to_snapshot, clones
 
     def test_migrate_to_another_share_uses_generic_copy(self):
@@ -2268,18 +2338,27 @@ class VmstoreNfsDriverEncryptedVolumeTestCase(_ExtendTestBase):
                 'capabilities': {'vendor_name': self.driver.vendor_name,
                                  'vmstore_qcow2_volumes': False}}
 
-        self.assertEqual((False, None), self.driver.migrate_volume(
-            mock.sentinel.ctxt, self._encrypted(attachments=[]), host))
+        for recorded in ('raw', 'qcow2', None):
+            self.mock_recorded_format.return_value = recorded
+            self.assertEqual((False, None), self.driver.migrate_volume(
+                mock.sentinel.ctxt, self._encrypted(attachments=[]), host),
+                recorded)
 
-    def test_revert_of_new_volume_is_refused(self):
-        """The header decides: the never-attached qcow2 file is refused."""
+    def test_revert_of_new_volume_uses_cinder_generic_copy(self):
+        """Not refused: the never-attached qcow2 file holds no guest data.
+
+        Decided before the header is read, whatever the record says.
+        """
         self.mock_qemu_img_info.return_value = _img_info('qcow2', 1)
 
-        self.assertRaises(exception.VolumeDriverException,
-                          self.driver.revert_to_snapshot, None,
-                          self._encrypted(attachments=[]),
-                          mock.Mock(id='snap-1'))
+        for recorded in ('raw', 'qcow2', None):
+            self.mock_recorded_format.return_value = recorded
+            self.assertRaises(NotImplementedError,
+                              self.driver.revert_to_snapshot, None,
+                              self._encrypted(attachments=[]),
+                              mock.Mock(id='snap-1'))
         self.driver._execute.assert_not_called()
+        self.mock_qemu_img_info.assert_not_called()
 
     def test_revert_of_raw_luks_uses_cinder_generic_copy(self):
         self.mock_qemu_img_info.return_value = self._raw_luks_info()
