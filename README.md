@@ -51,6 +51,8 @@ volume_backend_name = vmstore
 # vmstore_qcow2_volumes is deprecated and ignored: leave it unset (new volumes are raw).
 ```
 
+**Cinder `snapshot_same_host`:** keep it `true` (the Cinder default, `[DEFAULT]` section of `cinder.conf`). With `true`, Cinder creates a volume from a snapshot on the snapshot's own backend, so the driver clones it on the VMstore array. `false` lets the scheduler place the new volume on another backend, and the driver then uses the cross-backend path (clone on the source array and move the file, see [Cross-backend clone](#cross-backend-clone)), which is not supported for production in 3.0.12.
+
 ### List of configuration Parameters
 
 |Configuration Option|Type|Default Value|Required|Description|
@@ -64,8 +66,8 @@ volume_backend_name = vmstore
 |`vmstore_rest_connect_timeout`|Float|`30`|no|Specifies the time limit (in seconds) to establish connection to Vmstore REST API interface.|
 |`vmstore_rest_read_timeout`|Float|`300`|no|Specifies the time limit (in seconds) for Vmstore REST API interface to send a response.|
 |`vmstore_rest_backoff_factor`|Float|`1`|no|Specifies the backoff factor to apply between connection attempts to Vmstore REST API interface.|
-|`vmstore_rest_retry_count`|Int|`5`|no|Number of extra attempts for a VMstore REST request, with exponential backoff (`vmstore_rest_backoff_factor`); minimum 0. A request that did not reach VMstore (connection refused, host name not resolved, or connect timeout) is sent again, whatever its method. GET and DELETE requests are also sent again after a 5xx answer or a dropped connection. A request that creates a snapshot or a clone (local or remote) is never sent again once it may have reached VMstore. Never sent again: 4xx answers (after a 401 the driver logs in again and sends the request once more), read timeouts and TLS errors. Driver setup also uses this count. The hypervisor refresh has its own budget, `vmstore_refresh_retry_count`.|
-|`vmstore_refresh_retry_count`|Int|`1`|no|Specifies the number of times to repeat Vmstore RESTful API call to cinder/host/refresh in case of connection errors or Vmstore appliance retriable errors.|
+|`vmstore_rest_retry_count`|Int|`5`|no|Number of extra attempts for a VMstore REST API request, with exponential backoff (`vmstore_rest_backoff_factor`). A request is sent again when it did not reach VMstore (connection refused, host name not resolved, or connect timeout), whatever its method. GET and DELETE requests are also sent again after a 5xx answer or a dropped connection. Never sent again: 4xx answers (after a 401 the driver logs in again and sends the request once more), read timeouts, and TLS errors. POST requests that create snapshots or clones (`cinder/snapshot`, `cinder/clone`, and `vm` for remote clones) are never sent again once they may have reached VMstore. Driver setup also tries this many more times to reach VMstore. 0: one attempt.|
+|`vmstore_refresh_retry_count`|Int|`1`|no|Number of extra attempts for the hypervisor refresh request (`POST cinder/host/refresh`), with the backoff of `vmstore_rest_backoff_factor`. VMstore ignores a refresh for a host already in its queue, so the request is sent again when it did not reach VMstore (connection refused, host name not resolved, or connect timeout), after a dropped connection, and after a 5xx answer (VMstore answers a full refresh queue with HTTP 500 ERR-API-9926) or HTTP 429. Never sent again: other 4xx answers (after a 401 the driver logs in again and sends the request once more), read timeouts, and TLS errors. 0: one attempt.|
 |`vmstore_qcow2_volumes`|Boolean|`False`|no|**Deprecated since 3.0.12 and ignored from 3.0.12 (rc2 and later): remove the line, leave it unset.** New volumes are always raw; `True` only logs a warning. Before 3.0.12 it created new volumes as qcow2 files. See [Volume format: raw](#volume-format-raw).|
 |`vmstore_mount_point_base`|String|`$state_path/mnt`|no|Base directory containing NFS share mount points.|
 |`vmstore_sparsed_volumes`|Boolean|`True`|no|Defines whether the volumes need to be thin-provisioned.|
@@ -132,7 +134,7 @@ When a create or clone operation completes, the driver queries VMstore for the r
 
 When a volume is created from a snapshot that lives on a *different* VMstore backend, the driver clones the data across backends.
 
-**Not supported for production in 3.0.12.** Keep Cinder's `snapshot_same_host = true` (the default): Cinder then creates a volume from a snapshot on the snapshot's own backend and never takes this path. Do not set `cross_backend_clone_use_repl_path = true` on TxOS 6.0.x.
+**Not supported for production in 3.0.12.** Keep Cinder's `snapshot_same_host = true` (the default, see the note under [Installation](#installation)): Cinder then creates a volume from a snapshot on the snapshot's own backend and never takes this path. Do not set `cross_backend_clone_use_repl_path = true` on TxOS 6.0.x.
 
 Two workflows are available, selected per backend by `cross_backend_clone_use_repl_path`:
 

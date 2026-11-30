@@ -184,8 +184,10 @@ VMSTORE_PERF_OPTS = [
                      'clone is created on the source backend and the file is '
                      'moved to the destination backend instead. Creating a '
                      'volume from a snapshot on another backend is not '
-                     'supported for production in 3.0.12; do not set this '
-                     'to True on TxOS 6.0.x.'),
+                     'supported for production in 3.0.12: keep Cinder\'s '
+                     'snapshot_same_host = true (the default), so that a '
+                     'volume is created on its snapshot\'s backend, and do '
+                     'not set this to True on TxOS 6.0.x.'),
 ]
 
 VMSTORE_NFS_OPTS += (
