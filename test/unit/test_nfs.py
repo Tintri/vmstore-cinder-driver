@@ -27,6 +27,8 @@ from cinder import context
 from cinder import exception
 from cinder.tests.unit import test
 from cinder.tests.unit.volume.drivers.vmstore import set_vmstore_overrides
+from cinder.tests.unit.volume.drivers.vmstore import FILESYSTEM_NOT_RUNNING_ERROR
+from cinder.tests.unit.volume.drivers.vmstore import SHARED_WITH_LIVE_FILE_ERROR
 from cinder.volume.drivers.vmstore import api
 from cinder.volume.drivers.vmstore import nfs as vmstore_nfs
 from cinder.volume.drivers.vmstore import options as vmstore_options
@@ -631,6 +633,119 @@ class VmstoreNfsDriverSnapshotTestCase(test.TestCase):
         self.assertIn('snapshot-1', str(exc))
         driver.vmstore.snapshots.delete.assert_called_once()
 
+    # VME-48: filesystem error 27035 (a live file still shares the
+    # snapshot) clears once that file is deleted. VMstore sends it as
+    # ERR-API-3107 with "its live VM is still present" in causeDetails.
+
+    def test_delete_snapshot_shared_with_live_file_is_busy_then_deleted(self):
+        driver = self._driver()
+        driver.vmstore.snapshots.delete.side_effect = [
+            api.VmstoreException(SHARED_WITH_LIVE_FILE_ERROR), None]
+        snapshot = self._snapshot(provider_id='array-uuid-1')
+
+        self.assertRaises(exception.SnapshotIsBusy,
+                          driver.delete_snapshot, snapshot)
+        # Once the live file is gone, the next delete removes it.
+        driver.delete_snapshot(snapshot)
+
+        self.assertEqual(
+            [mock.call('array-uuid-1', missing_ok=False)] * 2,
+            driver.vmstore.snapshots.delete.call_args_list)
+        driver.vmstore.snapshots.list.assert_not_called()
+
+    def test_delete_snapshot_live_file_reason_without_code_is_busy(self):
+        """The 27035 reason alone is enough, whatever the code."""
+        driver = self._driver()
+        body = {key: value for key, value in
+                SHARED_WITH_LIVE_FILE_ERROR.items() if key != 'code'}
+        error = api.VmstoreException(body)
+        self.assertNotEqual('ERR-API-3107', error.code)
+        driver.vmstore.snapshots.delete.side_effect = error
+
+        self.assertRaises(exception.SnapshotIsBusy, driver.delete_snapshot,
+                          self._snapshot(provider_id='array-uuid-1'))
+
+        driver.vmstore.snapshots.delete.assert_called_once()
+
+    def test_delete_volume_snapshots_goes_on_when_shared_with_live_file(self):
+        """delete_volume's snapshot cleanup logs 27035 and goes on."""
+        driver = self._driver()
+        driver.vmstore.snapshots.list.return_value = [
+            {'vmName': 'volume-id-1', 'uuid': {'uuid': 'array-uuid-1'}},
+            {'vmName': 'volume-id-1', 'uuid': {'uuid': 'array-uuid-2'}},
+        ]
+        driver.vmstore.snapshots.delete.side_effect = [
+            api.VmstoreException(SHARED_WITH_LIVE_FILE_ERROR), None]
+        volume = mock.Mock()
+        volume.name_id = 'volume-id-1'
+
+        with mock.patch.object(vmstore_nfs, 'LOG') as log:
+            driver._delete_volume_snapshots(volume)
+
+        driver.vmstore.snapshots.delete.assert_has_calls(
+            [mock.call('array-uuid-1'), mock.call('array-uuid-2')])
+        self.assertEqual(
+            ['Could not delete VMstore snapshot array-uuid-1 of volume '
+             'volume-id-1 (Cannot delete the shared snapshot because its live '
+             'VM is still present); deleting the volume anyway, the snapshot '
+             'stays on VMstore.'],
+            self._warnings(log))
+
+    # VME-48: the busy message and the related log lines quote VMstore's
+    # reason, whatever it is, not only "delete the volumes first".
+
+    @staticmethod
+    def _warnings(log):
+        """The text of each LOG.warning call."""
+        return [call.args[0] % call.args[1] if len(call.args) > 1
+                else call.args[0] for call in log.warning.call_args_list]
+
+    def _busy_message(self, answer):
+        driver = self._driver()
+        driver.vmstore.snapshots.delete.side_effect = (
+            api.VmstoreException(answer))
+        with mock.patch.object(vmstore_nfs, 'LOG') as log:
+            exc = self.assertRaises(
+                exception.SnapshotIsBusy, driver.delete_snapshot,
+                self._snapshot(provider_id='array-uuid-1'))
+        # The same text goes to the log and to the exception.
+        self.assertEqual([str(exc)], self._warnings(log))
+        driver.vmstore.snapshots.delete.assert_called_once()
+        return str(exc)
+
+    def test_delete_snapshot_busy_message_quotes_shared_snapshot_reason(self):
+        self.assertEqual(
+            'VMstore refused to delete snapshot array-uuid-1 for Cinder '
+            'snapshot snapshot-1 (Cannot delete the shared snapshot because '
+            'its live VM is still present). If volumes were created from '
+            'this snapshot, delete them first; otherwise retry the delete '
+            'later.',
+            self._busy_message(SHARED_WITH_LIVE_FILE_ERROR))
+
+    def test_delete_snapshot_busy_message_quotes_transient_reason(self):
+        msg = self._busy_message(FILESYSTEM_NOT_RUNNING_ERROR)
+        self.assertIn('snapshot array-uuid-1 for Cinder snapshot snapshot-1 '
+                      '(Filesystem is not running. Please retry).', msg)
+        self.assertIn('otherwise retry the delete later', msg)
+
+    def test_delete_volume_snapshots_log_quotes_transient_reason(self):
+        driver = self._driver()
+        driver.vmstore.snapshots.list.return_value = [
+            {'vmName': 'volume-id-1', 'uuid': {'uuid': 'array-uuid-1'}}]
+        driver.vmstore.snapshots.delete.side_effect = api.VmstoreException(
+            FILESYSTEM_NOT_RUNNING_ERROR)
+        volume = mock.Mock()
+        volume.name_id = 'volume-id-1'
+
+        with mock.patch.object(vmstore_nfs, 'LOG') as log:
+            driver._delete_volume_snapshots(volume)
+
+        self.assertEqual(
+            ['Could not delete VMstore snapshot array-uuid-1 of volume '
+             'volume-id-1 (Filesystem is not running. Please retry); '
+             'deleting the volume anyway, the snapshot stays on VMstore.'],
+            self._warnings(log))
+
     def test_delete_snapshot_lookup_not_found_raises_with_context(self):
         """A NotFound on the lookup cannot tell us the snapshot is gone."""
         driver = self._driver()
@@ -743,6 +858,44 @@ class VmstoreNfsDriverSnapshotTestCase(test.TestCase):
         self.assertEqual([{'id': 'm1', 'status': 'deleted'},
                           {'id': 'm2', 'status': 'available'}],
                          snapshot_updates)
+
+    @mock.patch('cinder.objects.VolumeList.get_all')
+    def test_delete_group_snapshot_shared_with_live_file_keeps_member(
+            self, mock_get_all):
+        """VME-48: 27035 on a member keeps it available, like any 3107."""
+        driver = self._driver()
+        group_snapshot, members = self._group_snapshot()
+        mock_get_all.side_effect = self._volumes_from({})
+        driver.vmstore.snapshots.delete.side_effect = [
+            None, api.VmstoreException(SHARED_WITH_LIVE_FILE_ERROR)]
+
+        model_update, snapshot_updates = driver.delete_group_snapshot(
+            self.context, group_snapshot, members)
+
+        self.assertEqual({'status': 'error'}, model_update)
+        self.assertEqual([{'id': 'm1', 'status': 'deleted'},
+                          {'id': 'm2', 'status': 'available'}],
+                         snapshot_updates)
+
+    @mock.patch('cinder.objects.VolumeList.get_all')
+    def test_delete_group_snapshot_busy_member_log_quotes_reason(
+            self, mock_get_all):
+        """VME-48: the member line says why VMstore kept the snapshot."""
+        driver = self._driver()
+        group_snapshot, members = self._group_snapshot()
+        mock_get_all.side_effect = self._volumes_from({})
+        driver.vmstore.snapshots.delete.side_effect = [
+            None, api.VmstoreException(SHARED_WITH_LIVE_FILE_ERROR)]
+
+        with mock.patch.object(vmstore_nfs, 'LOG') as log:
+            driver.delete_group_snapshot(self.context, group_snapshot, members)
+
+        group_lines = [line for line in self._warnings(log)
+                       if line.startswith('Group snapshot gsnap-1')]
+        self.assertEqual(1, len(group_lines))
+        self.assertIn('snapshot m2 stays available', group_lines[0])
+        self.assertIn('(Cannot delete the shared snapshot because its live '
+                      'VM is still present)', group_lines[0])
 
     @mock.patch('cinder.objects.VolumeList.get_all')
     def test_delete_group_snapshot_other_failure_marks_member_error(
@@ -2629,7 +2782,9 @@ class VmstoreNfsDriverTempCloneCleanupTestCase(_ExtendTestBase):
                               'src-share', source_proxy, 'lock')
         self.assertEqual([], os.listdir(src_mnt))
 
-    def _replicate(self, wait_side_effect=None, create_file=True):
+    def _replicate(self, wait_side_effect=None, create_file=True,
+                   task_answers=None):
+        """Remote clone; task_answers runs the real task wait on them."""
         clone_dir = os.path.join(self.mnt, 'clone-dst-vol-new')
 
         def task(payload):
@@ -2639,10 +2794,17 @@ class VmstoreNfsDriverTempCloneCleanupTestCase(_ExtendTestBase):
             return {'uuid': {'uuid': 'task-1'}}
         source_proxy = mock.Mock()
         source_proxy.virtual_machines.create.side_effect = task
+        source_proxy.tasks.getTaskById.side_effect = task_answers
         self.configuration.vmstore_task_timeout = 10
         self.configuration.vmstore_task_poll_interval = 1
-        with mock.patch.object(vmstore_nfs.utils, 'wait_for_task_completion',
-                               side_effect=wait_side_effect):
+        if task_answers is None:
+            wait = mock.patch.object(vmstore_nfs.utils,
+                                     'wait_for_task_completion',
+                                     side_effect=wait_side_effect)
+        else:
+            wait = mock.patch.object(vmstore_nfs.utils, 'time',
+                                     **{'monotonic.return_value': 0.0})
+        with wait:
             self.driver._replicate_and_clone_volume(
                 self.volume, self.snapshot, mock.Mock(nas_host='10.0.0.2'),
                 source_proxy, [{'id': 'repl-1'}], 'lock')
@@ -2670,6 +2832,163 @@ class VmstoreNfsDriverTempCloneCleanupTestCase(_ExtendTestBase):
             c[0][1].get('dir', '').endswith('clone-dst-vol-new')
             for c in mock_log.error.call_args_list
             if len(c[0]) > 1 and isinstance(c[0][1], dict)))
+
+    def test_replication_task_success_moves_file(self):
+        clone_dir = self._replicate(task_answers=[
+            {'state': 'RUNNING', 'jobDone': False},
+            {'state': 'SUCCESS', 'jobDone': True}])
+
+        self.assertFalse(os.path.exists(clone_dir))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.mnt, 'volume-vol-new')))
+
+    def test_replication_task_failed_raises_and_keeps_dir(self):
+        """A failed task is not a success, even with a file in place (VME-48).
+
+        The file the array left is not moved into the volume, and the
+        directory is left with the ERROR asking to remove it.
+        """
+        failed = {'state': 'FAILED', 'jobDone': True,
+                  'progressDescription': 'Remote clone operation has failed.'}
+        with mock.patch.object(vmstore_nfs, 'LOG') as mock_log:
+            error = self.assertRaises(api.VmstoreException, self._replicate,
+                                      task_answers=[failed])
+
+        self.assertEqual('TaskFailed', error.code)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.mnt, 'volume-vol-new')))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.mnt, 'clone-dst-vol-new', 'volume-src')))
+        self.assertTrue(any(
+            c[0][1].get('dir', '').endswith('clone-dst-vol-new')
+            for c in mock_log.error.call_args_list
+            if len(c[0]) > 1 and isinstance(c[0][1], dict)))
+
+    def test_replication_task_unreadable_raises_and_keeps_dir(self):
+        error = self.assertRaises(api.VmstoreException, self._replicate,
+                                  task_answers=[None])
+
+        self.assertEqual('TaskUnreadable', error.code)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.mnt, 'volume-vol-new')))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.mnt, 'clone-dst-vol-new')))
+
+
+class VmstoreNfsDriverFromSnapshotProviderIdTestCase(_ExtendTestBase):
+    """Same-backend create from snapshot clones provider_id (VME-48).
+
+    3.0.12 records the VMstore snapshot UUID in provider_id at create;
+    snapshots from older drivers have none and are found by name.
+    """
+
+    def setUp(self):
+        super(VmstoreNfsDriverFromSnapshotProviderIdTestCase, self).setUp()
+        self.mnt = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.mnt, ignore_errors=True)
+        self.driver.nas_path = '/tintri/test_share'
+        self._patch_driver('_get_mount_point_for_share', return_value=self.mnt)
+        self._patch_driver('_get_share_path',
+                           return_value='192.168.1.1:/tintri/test_share')
+        self.mock_wait = self._patch_driver('_wait_for_snapshot',
+                                            return_value='by-name-uuid')
+        self.volume = _FakeVolume(id='vol-new', name='volume-vol-new',
+                                  name_id='vol-new', size=10)
+        self.temp_dir = os.path.join(self.mnt, 'snapshot-1-vol-vol-new')
+
+    @staticmethod
+    def _snapshot(provider_id):
+        snapshot = mock.MagicMock()
+        snapshot.provider_id = provider_id
+        snapshot.__getitem__.side_effect = {
+            'name': 'snapshot-1', 'volume_name': 'volume-src'}.__getitem__
+        return snapshot
+
+    def _clone_creates_dir(self, *args, **kwargs):
+        os.mkdir(self.temp_dir)
+        open(os.path.join(self.temp_dir, 'volume-src'), 'w').close()
+
+    def _from_snapshot(self, provider_id):
+        self.driver._create_volume_from_snapshot_same_backend(
+            self.volume, self._snapshot(provider_id), 'lock')
+
+    def _assert_cloned(self, snap_uuid):
+        """The clone request is the one sent before 3.0.12."""
+        self.driver.vmstore.clones.create.assert_called_once_with({
+            'typeId': ('com.tintri.api.rest.v310.dto.domain.'
+                       'beans.cinder.CinderCloneSpec'),
+            'tintriSnapshotUuid': snap_uuid,
+            'destinationPaths': 'test_share/snapshot-1-vol-vol-new',
+        })
+        self.assertEqual(['volume-vol-new'], os.listdir(self.mnt))
+
+    def test_provider_id_cloned_without_polling(self):
+        self.driver.vmstore.clones.create.side_effect = self._clone_creates_dir
+
+        self._from_snapshot('array-uuid-9')
+
+        self.mock_wait.assert_not_called()
+        self.driver.vmstore.snapshots.list.assert_not_called()
+        self._assert_cloned('array-uuid-9')
+
+    def test_no_provider_id_polls_by_name_as_before(self):
+        """Snapshots created by drivers before 3.0.12."""
+        for provider_id in (None, ''):
+            self.driver.vmstore.clones.create.reset_mock()
+            self.driver.vmstore.clones.create.side_effect = (
+                self._clone_creates_dir)
+            self.mock_wait.reset_mock()
+            for name in os.listdir(self.mnt):
+                os.remove(os.path.join(self.mnt, name))
+
+            self._from_snapshot(provider_id)
+
+            self.mock_wait.assert_called_once_with('snapshot-1')
+            self._assert_cloned('by-name-uuid')
+
+    def test_no_provider_id_not_found_by_name_raises_not_found(self):
+        self.mock_wait.return_value = None
+
+        error = self.assertRaises(api.VmstoreException,
+                                  self._from_snapshot, None)
+
+        self.assertEqual('NotFound', error.code)
+        self.driver.vmstore.clones.create.assert_not_called()
+
+    def test_stale_provider_id_raises_naming_it_without_name_lookup(self):
+        """The VMstore snapshot was deleted out of band.
+
+        VMstore answers with its generic clone error. The driver does not
+        look for another snapshot by name: it would not be the one recorded
+        at create, and the poll would only delay the same failure.
+        """
+        def clone_fails(*args, **kwargs):
+            os.mkdir(self.temp_dir)
+            raise api.VmstoreException(
+                code='ERR-API-3206', message='Clone from snapshot failed 2')
+        self.driver.vmstore.clones.create.side_effect = clone_fails
+
+        error = self.assertRaises(api.VmstoreException,
+                                  self._from_snapshot, 'gone-uuid')
+
+        self.assertEqual('ERR-API-3206', error.code)
+        for text in ('gone-uuid', 'snapshot-1', 'provider_id',
+                     'Clone from snapshot failed 2'):
+            self.assertIn(text, str(error))
+        self.mock_wait.assert_not_called()
+        self.driver.vmstore.snapshots.list.assert_not_called()
+        self.driver.vmstore.clones.create.assert_called_once()
+        self.assertEqual([], os.listdir(self.mnt))
+
+    def test_no_provider_id_clone_failure_raised_unchanged(self):
+        error_in = api.VmstoreException(code='ERR-API-3206',
+                                        message='Clone from snapshot failed 2')
+        self.driver.vmstore.clones.create.side_effect = error_in
+
+        error = self.assertRaises(api.VmstoreException,
+                                  self._from_snapshot, None)
+
+        self.assertIs(error_in, error)
 
 
 class VmstoreNfsDriverInheritFormatTestCase(_ExtendTestBase):

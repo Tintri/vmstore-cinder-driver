@@ -1353,10 +1353,12 @@ class VmstoreNfsDriver(nfs.NfsDriver):
                     try:
                         self.vmstore.snapshots.delete(snap_uuid)
                     except api.VmstoreException as e:
-                        LOG.warning('Failed to delete snapshot %(snap)s '
-                                    'for volume %(vol)s: %(err)s',
+                        LOG.warning('Could not delete VMstore snapshot '
+                                    '%(snap)s of volume %(vol)s (%(reason)s); '
+                                    'deleting the volume anyway, the '
+                                    'snapshot stays on VMstore.',
                                     {'snap': snap_uuid, 'vol': volume_id,
-                                     'err': e})
+                                     'reason': self._vmstore_reason(e)})
         except api.VmstoreException as e:
             LOG.warning('Failed to list snapshots for volume %(vol)s: %(err)s',
                         {'vol': volume_id, 'err': e})
@@ -1452,12 +1454,36 @@ class VmstoreNfsDriver(nfs.NfsDriver):
     def _snapshot_in_use(error):
         """True if VMstore refused a snapshot delete because of clones.
 
-        ERR-API-3107 covers clones and leftover clone directories ("its live
-        VM is still present", "has younger or older siblings"); the text
-        check covers responses without the code.
+        VMstore answers a refused snapshot delete with ERR-API-3107 and the
+        reason in causeDetails. Clones and leftover clone directories give
+        "its live VM is still present" (filesystem error 27035, which clears
+        once the live file sharing the snapshot is deleted) or "has younger
+        or older siblings". The text check matches the 27035 reason
+        whatever the code.
         """
         return (error.code == 'ERR-API-3107'
                 or 'VM is still present' in str(error))
+
+    @staticmethod
+    def _vmstore_reason(error):
+        """Return VMstore's reason for a refused request, for messages.
+
+        VMstore puts it in causeDetails: after "Reason: " when the answer
+        names the object ("Failed to delete snapshot (ID=...) of VM ....
+        Reason: Cannot delete the shared snapshot because its live VM is
+        still present"), otherwise on its own ("Filesystem is not running.
+        Please retry").
+        """
+        details = getattr(error, 'cause_details', None) or str(error)
+        return ' '.join(details.rsplit('Reason:', 1)[-1].split())
+
+    @classmethod
+    def _snapshot_busy_message(cls, name, snap_uuid, error):
+        """Message for a snapshot delete VMstore refused (VME-48)."""
+        return (f'VMstore refused to delete snapshot {snap_uuid} for Cinder '
+                f'snapshot {name} ({cls._vmstore_reason(error)}). If volumes '
+                f'were created from this snapshot, delete them first; '
+                f'otherwise retry the delete later.')
 
     @staticmethod
     def _snapshot_provider_id(snapshot):
@@ -1579,8 +1605,9 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         VMstore can answer NotFound for a snapshot that still exists, for
         example while its VM association is broken (VMTS-279), so a
         NotFound is checked against a fresh listing. A snapshot that clones
-        still use is refused with SnapshotIsBusy: Cinder keeps it available
-        and the VMstore snapshot is deleted once its clones are gone.
+        still use is refused with SnapshotIsBusy, whose message quotes
+        VMstore's reason: Cinder keeps it available and the VMstore
+        snapshot is deleted once its clones are gone.
         Reporting success there left the VMstore snapshot on the array for
         good.
 
@@ -1600,11 +1627,10 @@ class VmstoreNfsDriver(nfs.NfsDriver):
             self.vmstore.snapshots.delete(snap_uuid, missing_ok=False)
         except api.VmstoreException as e:
             if self._snapshot_in_use(e):
-                LOG.warning(
-                    'Snapshot %(name)s (VMstore %(uuid)s) is still used by '
-                    'volumes created from it; delete those volumes first: '
-                    '%(err)s', {'name': name, 'uuid': snap_uuid, 'err': e})
-                raise exception.SnapshotIsBusy(snapshot_name=name)
+                msg = self._snapshot_busy_message(name, snap_uuid, e)
+                LOG.warning(msg)
+                raise exception.SnapshotIsBusy(message=msg,
+                                               snapshot_name=name)
             if e.code != 'RESOURCE_NOT_FOUND':
                 raise self._snapshot_delete_error(name, snap_uuid, e)
             remaining = self._find_vmstore_snapshot(name)
@@ -1664,7 +1690,11 @@ class VmstoreNfsDriver(nfs.NfsDriver):
             try:
                 self.delete_snapshot(snapshot)
                 update['status'] = fields.SnapshotStatus.DELETED
-            except exception.SnapshotIsBusy:
+            except exception.SnapshotIsBusy as busy:
+                LOG.warning('Group snapshot %(group_snapshot)s: snapshot '
+                            '%(snapshot)s stays available: %(err)s',
+                            {'group_snapshot': group_snapshot.id,
+                             'snapshot': snapshot.id, 'err': busy})
                 update['status'] = fields.SnapshotStatus.AVAILABLE
                 model_update['status'] = fields.GroupSnapshotStatus.ERROR
             except Exception as e:
@@ -1962,8 +1992,10 @@ class VmstoreNfsDriver(nfs.NfsDriver):
 
         LOG.debug('Remote clone task created: %s', task_id)
 
-        # Wait for the task to complete. If it does not, the array may still
-        # be writing the directory, so it is not removed here.
+        # Wait for the task to end in SUCCESS. A task that failed, was
+        # cancelled, cannot be read or does not end in time raises (VME-48).
+        # The directory is not removed here: unless the task is known to
+        # have ended, the array may still be writing it.
         timeout = self.configuration.vmstore_task_timeout
         poll_interval = self.configuration.vmstore_task_poll_interval
         try:
@@ -2112,7 +2144,13 @@ class VmstoreNfsDriver(nfs.NfsDriver):
     def _create_volume_from_snapshot_same_backend(self, volume, snapshot, lock_key):
         """Create volume from snapshot on the same backend.
 
-        Uses original logic for same-backend operations.
+        The VMstore snapshot is the one recorded in provider_id at create
+        (VME-48), as for delete. A snapshot without provider_id, created by
+        a driver before 3.0.12, is found by name. A clone failure with a
+        provider_id is raised naming that VMstore snapshot, never retried
+        with the name: VMstore answers a missing snapshot with the same
+        ERR-API-3206 as any other clone failure, and a snapshot found by
+        name would not be the one recorded at create.
 
         :param volume: reference of volume to be created
         :param snapshot: reference of source snapshot
@@ -2121,13 +2159,18 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         LOG.debug('Snapshot %(snap)s is on current backend',
                   {'snap': snapshot['name']})
 
-        # Use current proxy to find snapshot
-        snap_uuid = self._wait_for_snapshot(snapshot['name'])
-
-        if not snap_uuid:
-            msg = f'Snapshot {snapshot["name"]} not found after polling timeout'
-            LOG.error(msg)
-            raise api.VmstoreException(code='NotFound', message=msg)
+        provider_id = self._snapshot_provider_id(snapshot)
+        if provider_id:
+            snap_uuid = provider_id
+            LOG.debug('Snapshot %(snap)s is VMstore snapshot %(uuid)s '
+                      '(provider_id)',
+                      {'snap': snapshot['name'], 'uuid': snap_uuid})
+        else:
+            snap_uuid = self._wait_for_snapshot(snapshot['name'])
+            if not snap_uuid:
+                msg = f'Snapshot {snapshot["name"]} not found after polling timeout'
+                LOG.error(msg)
+                raise api.VmstoreException(code='NotFound', message=msg)
 
         # Create clone on current backend
         vmstore_subdir = self.nas_path.removeprefix(self.TINTRI_PATH_PREFIX)
@@ -2155,14 +2198,34 @@ class VmstoreNfsDriver(nfs.NfsDriver):
             {'snap': snapshot['name'], 'path': clone_path, 'lock': lock_key})
 
         # Use current backend's proxy to create the clone
-        self._clone_and_move(
-            functools.partial(self.vmstore.clones.create, payload),
-            temp_clone_dir, temp_clone_path, clone_destination)
+        try:
+            self._clone_and_move(
+                functools.partial(self.vmstore.clones.create, payload),
+                temp_clone_dir, temp_clone_path, clone_destination)
+        except api.VmstoreException as exc:
+            if not provider_id:
+                raise
+            raise self._provider_id_clone_error(snapshot, provider_id,
+                                                exc) from exc
 
         LOG.debug(
             'Clone renamed from %(src)s to %(dst)s with lock %(lock)s',
             {'src': temp_clone_path, 'dst': clone_destination,
              'lock': lock_key})
+
+    @staticmethod
+    def _provider_id_clone_error(snapshot, provider_id, error):
+        """Log and return a clone failure naming the recorded VMstore snapshot.
+
+        A provider_id whose VMstore snapshot is gone, for example deleted
+        out of band, fails here with VMstore's generic clone error.
+        """
+        msg = (f'Cannot clone VMstore snapshot {provider_id}, recorded in '
+               f'provider_id of snapshot {snapshot["name"]}: {error}. If '
+               f'that VMstore snapshot no longer exists, volumes cannot be '
+               f'created from this snapshot; delete it.')
+        LOG.error(msg)
+        return api.VmstoreException(code=error.code, message=msg)
 
     def create_cloned_volume(self, volume, src_vref):
         """Creates a clone of the specified volume.

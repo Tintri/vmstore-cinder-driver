@@ -105,7 +105,7 @@ Configuration Parameters
      - Int
      - ``1``
      - no
-     - Specifies the number of times to repeat Vmstore RESTful API call to cinder/host/refresh in case of connection errors or Vmstore appliance retriable errors.
+     - Number of extra attempts for the hypervisor refresh request (cinder/host/refresh) when it gets no answer (connection error or connect timeout), HTTP 429 (VMstore's refresh queue is full) or a 5xx answer. Other errors and read timeouts are not retried. 0 or a negative value: one attempt.
    * - ``vmstore_qcow2_volumes``
      - Boolean
      - ``False``
