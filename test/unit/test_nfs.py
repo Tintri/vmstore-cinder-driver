@@ -1973,6 +1973,30 @@ class VmstoreNfsDriverReconcileOnAttachTestCase(_ExtendTestBase):
         self.driver._execute.assert_called_once_with(
             'truncate', '-s', '20G', self.path, run_as_root=True)
 
+    def test_grow_warning_names_both_causes_and_keeps_lab_phrase(self):
+        """The grow warning names both causes of a small file.
+
+        An online extend Nova did not apply, or an encrypted volume before
+        its first attach (Cinder creates it small). The lab suite
+        test/lab/volume-extend/run.sh (E4) greps the cinder-volume log for
+        "smaller than its size", so that phrase must stay.
+        """
+        self.mock_qemu_img_info.return_value = _img_info('raw', 10)
+        # attach check, locked re-check, grow, verify
+        self.mock_raw_file_size.side_effect = [10 * units.Gi, 10 * units.Gi,
+                                               10 * units.Gi, 20 * units.Gi]
+
+        with mock.patch.object(vmstore_nfs, 'LOG') as mock_log:
+            self._connect(self._volume(size=20, attachments=[]))
+
+        messages = [c[0][0] % c[0][1] for c in mock_log.warning.call_args_list
+                    if 'growing it before attach' in c[0][0]]
+        self.assertEqual(1, len(messages))
+        self.assertIn('smaller than its size 20G', messages[0])
+        self.assertIn('an online extend Nova did not apply', messages[0])
+        self.assertIn('an encrypted volume before its first attach',
+                      messages[0])
+
     def test_not_resized_while_attached_elsewhere(self):
         """Another live attachment may have the file open: do not touch it."""
         self.mock_qemu_img_info.return_value = _img_info('qcow2', 10)
@@ -2599,9 +2623,9 @@ class VmstoreNfsDriverRevertToSnapshotTestCase(_ExtendTestBase):
     """revert_to_snapshot (VME-29).
 
     Cinder's generic revert copies exactly the volume size: byte-exact for
-    a raw file, but it cut a qcow2 file short (lab, PCD Aug P2). Some Cinder
+    a raw file, but it cut a qcow2 file short (lab, PCD 2026.8). Some Cinder
     builds' NFS revert needs a snapshot info file and always failed (lab,
-    PCD Dec).
+    PCD 2026.12).
     """
 
     def setUp(self):

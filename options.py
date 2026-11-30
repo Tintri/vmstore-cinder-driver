@@ -94,8 +94,11 @@ VMSTORE_CONNECTION_OPTS = [
                     'timeouts, and TLS errors. 0: one attempt.'),
     cfg.IntOpt('vmstore_get_vd_timeout',
                default=8,
-               help='Specifies the timeout for attempting to get virtual '
-                    'disk of a volume.'),
+               help='Cap in seconds on the sleep between two virtual disk '
+                    'lookups of a volume. The sleep starts at '
+                    'vmstore_snapshot_poll_initial_delay and doubles after '
+                    'each failed lookup. Not a timeout on the lookup '
+                    'request.'),
 ]
 
 VMSTORE_NFS_OPTS = [
@@ -111,9 +114,12 @@ VMSTORE_NFS_OPTS = [
                                   'its file. Existing qcow2 volumes keep '
                                   'their format.',
                 help='Ignored from 3.0.12 (rc2 and later): every new empty '
-                     'volume is a raw file recorded raw, and True only logs '
-                     'a warning once per backend. Before 3.0.12 it created '
-                     'new volumes as qcow2 files. Remove the line and leave '
+                     'volume that is not encrypted is a raw file recorded '
+                     'raw, and True only logs a warning once per backend. An '
+                     'encrypted volume starts as the small qcow2 file with '
+                     'LUKS inside that Cinder creates, and is handled as '
+                     'raw. Before 3.0.12-rc2 it created new volumes as '
+                     'qcow2 files. Remove the line and leave '
                      'the option unset: oslo.config logs a deprecation '
                      'notice whenever it is present, even when it is False. '
                      'Existing qcow2 volumes keep their format.'),
@@ -152,15 +158,20 @@ VMSTORE_DATASET_OPTS = [
 VMSTORE_PERF_OPTS = [
     cfg.IntOpt('vmstore_snapshot_poll_timeout',
                default=30,
-               help='Maximum time to wait for snapshot detection (seconds). '
-                    'Default 30s.'),
+               help='Maximum time in seconds to poll for a snapshot by name, '
+                    'when the driver has no VMstore UUID for it. Default '
+                    '30s.'),
     cfg.FloatOpt('vmstore_snapshot_poll_initial_delay',
                  default=0.5,
-                 help='Initial delay between snapshot poll attempts (seconds). '
-                      'Uses exponential backoff up to 5s max.'),
+                 help='First sleep in seconds between two snapshot polls, '
+                      'doubled after each up to '
+                      'vmstore_snapshot_max_delay. Also the first sleep '
+                      'between two virtual disk lookups, doubled up to '
+                      'vmstore_get_vd_timeout.'),
     cfg.IntOpt('vmstore_virtual_disk_retries',
                default=3,
-               help='Number of retries for virtual disk lookup before failing.'),
+               help='Number of virtual disk lookups before failing, the '
+                    'first one included (3 means at most 3 lookups).'),
     cfg.IntOpt('vmstore_refresh_cooldown',
                default=600,
                min=0,
@@ -176,9 +187,9 @@ VMSTORE_PERF_OPTS = [
                      'to allow concurrent operations on different volumes. '
                      'Set to False for legacy backend-wide locking.'),
     cfg.FloatOpt('vmstore_snapshot_max_delay',
-                default=12.0,
-                help='Maximum delay for snapshot operations (seconds). '
-                     'Uses exponential backoff up to this value.'),
+                 default=12.0,
+                 help='Cap in seconds on the sleep between two snapshot '
+                      'polls, which doubles after each poll.'),
     cfg.IntOpt('vmstore_task_timeout',
                default=86400,
                help='Maximum time to wait for a VMstore async task (such as '
@@ -194,7 +205,12 @@ VMSTORE_PERF_OPTS = [
                      'different VMstore backend, use a VMstore replication path '
                      'to remotely clone the data. When False (the default), the '
                      'clone is created on the source backend and the file is '
-                     'moved to the destination backend instead.'),
+                     'moved to the destination backend instead. Creating a '
+                     'volume from a snapshot on another backend is not '
+                     'supported for production in 3.0.12: keep Cinder\'s '
+                     'snapshot_same_host = true (the default), so that a '
+                     'volume is created on its snapshot\'s backend, and do '
+                     'not set this to True on TxOS 6.0.x.'),
 ]
 
 VMSTORE_NFS_OPTS += (

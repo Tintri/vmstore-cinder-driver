@@ -1,13 +1,17 @@
 # Runbook: volume migration lab test (VME-29)
 
-Script: `test/lab/volume-migration/run.sh`. Issue: [VME-29](https://ime-ddn.atlassian.net/browse/VME-29).
+Script: `test/lab/volume-migration/run.sh`. Issue: VME-29.
 
 ## What it tests
 
-The driver has no `migrate_volume`, so Cinder moves our volumes with its generic
-migration: create a new volume on the destination, byte-copy the data with `dd`,
-then swap the database records. The script runs the scenario Platform9 reported
-plus the checks that came out of the investigation:
+Up to 3.0.11 the driver had no `migrate_volume`, so Cinder moved our volumes with
+its generic migration: create a new volume on the destination, byte-copy the data
+with `dd`, then swap the database records. 3.0.12 has one (VME-29): a move to a
+host that serves the same VMstore share, as in this script, copies nothing; the
+file stays and only the volume's host changes. To another share or array, a qcow2
+file is refused and a raw file is left to the generic copy (see the README,
+"Volume format: raw"). The script runs the scenario Platform9 reported plus the
+checks that came out of the investigation:
 
 | Check | What is verified |
 | --- | --- |
@@ -68,8 +72,9 @@ setup problem (nothing tested).
   with more than 1073741824 bytes when the backend creates qcow2 volumes (a driver before
   3.0.12-rc2 with the option on), `record=raw file=raw` with exactly 1073741824 bytes when
   it creates raw ones (3.0.12-rc2 and later, whatever the option says).
-- `### B. after volume migration`: same fields after the generic migration, then
-  `RESULT R1` and `RESULT R2`.
+- `### B. after volume migration`: same fields after the migration (with 3.0.12 a
+  move without any copy, the file unchanged; with older drivers Cinder's generic
+  copy), then `RESULT R1` and `RESULT R2`.
 - `### C. after live migration`: VM host, migration record, libvirt disk type against
   the file format, then `RESULT R3`, followed by nova-compute errors and warnings for
   the VM and the volume from both hosts.

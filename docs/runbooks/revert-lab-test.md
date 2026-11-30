@@ -1,6 +1,6 @@
 # Runbook: revert to snapshot lab test (VME-29)
 
-Script: `test/lab/revert/run.sh`. Issue: [VME-29](https://ime-ddn.atlassian.net/browse/VME-29).
+Script: `test/lab/revert/run.sh`. Issue: VME-29.
 
 ## What it tests
 
@@ -8,7 +8,7 @@ Script: `test/lab/revert/run.sh`. Issue: [VME-29](https://ime-ddn.atlassian.net/
 the driver had no `revert_to_snapshot`, so what happened was decided by the PCD Cinder build,
 not by the driver. Two labs, measured by hand on 2026-11-29:
 
-- **PCD 2026.8 (Aug P2), driver 3.0.9.** Cinder's `NfsDriver` has no NFS revert of its own:
+- **PCD 2026.8, driver 3.0.9.** Cinder's `NfsDriver` has no NFS revert of its own:
   its `_revert_to_snapshot` raises `NotImplementedError`, and Cinder falls back to its generic
   revert (`_revert_to_snapshot_generic`): a temporary volume made from the snapshot (a VMstore
   clone, named `[revert] temporary volume created from snapshot <id>`), attached on the
@@ -23,7 +23,7 @@ not by the driver. Two labs, measured by hand on 2026-11-29:
     end of the file and `qemu-img check` reported 6 errors ("Data may be corrupted, or
     further writes to the image may corrupt it"). Anything stored there, for example a GPT
     backup header, is lost. Cinder still reported the revert as successful.
-- **PCD 2026.12 (Dec), driver 3.0.11.** Cinder declares
+- **PCD 2026.12, driver 3.0.11.** Cinder declares
   `class NfsDriver(remotefs.RevertToSnapshotMixin, remotefs.RemoteFSSnapDriverDistributed)`.
   The mixin's revert first reads the volume's snapshot info file, `volume-<id>.info`. VMstore
   volumes never have one (their snapshots live on the array), so every revert failed at once
@@ -68,8 +68,8 @@ change the revert code. Turning the option on no longer covers V2.
 
 | Driver and Cinder | V1 | V2 | V3 |
 | --- | --- | --- | --- |
-| 3.0.9, PCD 2026.8 (Aug P2): generic copy | PASS, byte-exact (with the option on, new empty volumes are qcow2: V1 SKIPs and the raw case is V3) | FAIL: file cut short (1074135040 -> 1073741824 bytes), `qemu-img check` rc 2 (measured by hand) | PASS: byte-exact, the record stays `qcow2` (measured by hand) |
-| 3.0.11, PCD 2026.12 (Dec): `RevertToSnapshotMixin` | FAIL: volume `error`, `FileNotFoundError` on `volume-<id>.info`, data unchanged (measured by hand) | FAIL the same way: `error`, file unchanged, but not refused by the driver | as V1, when the image volume is recorded qcow2 |
+| 3.0.9, PCD 2026.8: generic copy | PASS, byte-exact (with the option on, new empty volumes are qcow2: V1 SKIPs and the raw case is V3) | FAIL: file cut short (1074135040 -> 1073741824 bytes), `qemu-img check` rc 2 (measured by hand) | PASS: byte-exact, the record stays `qcow2` (measured by hand) |
+| 3.0.11, PCD 2026.12: `RevertToSnapshotMixin` | FAIL: volume `error`, `FileNotFoundError` on `volume-<id>.info`, data unchanged (measured by hand) | FAIL the same way: `error`, file unchanged, but not refused by the driver | as V1, when the image volume is recorded qcow2 |
 | 3.0.12-rc1 (VME-29 change), either Cinder | PASS (generic copy) | PASS with the option on: refused, volume `error`, file unchanged, the log names the refusal; SKIP with it off | PASS (generic copy); SKIP when the image volume is not recorded qcow2 |
 | 3.0.12-rc2 and later, either Cinder, any option value | PASS (generic copy, on the raw empty volume) | SKIP: no qcow2 volume file (new empty volumes are raw, VME-37) | SKIP: 3.0.12 records image volumes raw |
 
@@ -82,8 +82,10 @@ change the revert code. Turning the option on no longer covers V2.
 - On the cinder-volume host: `qemu-io`, `qemu-img` and the cinder-volume service's Python
   (`CINDER_VENV`), and the type's share mounted. The format record is read with
   `test/lab/volume-migration/volume_record.py`, copied to `/root/<PREFIX>-lab` for the run.
-- A readable cinder-volume log on at least one `LOG_SSH` host: a refused revert and a Cinder
-  error both end in `error`, and only the log tells them apart. Logs are filtered from the run
+- A readable cinder-volume log on at least one `LOG_SSH` host, for V2: a refused revert and a
+  Cinder error both end in `error`, and only the log tells them apart. Without one, the
+  precheck stops only when V2 can run (`vmstore_qcow2_volumes` on and a driver before
+  3.0.12-rc2); otherwise it warns and goes on, since V2 SKIPs. Logs are filtered from the run
   start in each host's own time zone.
 - Project quota for 3 volumes (2 plus Cinder's temporary volume) and 2 snapshots. The
   precheck prints the free quota when the CLI reports it.
@@ -110,12 +112,14 @@ back after (`docs/runbooks/driver-swap.md`).
 ## Reading the output
 
 - `### precheck`: the backend of the type and the hosts serving it, the backend's
-  `vmstore_qcow2_volumes`, and the free quota.
+  `vmstore_qcow2_volumes`, whether the installed driver makes every new empty volume raw
+  whatever the option says (3.0.12-rc2 and later; read from the driver code, since rc1
+  reports the same version), and the free quota.
 - `driver on <host>` and `revert path`: what the installed driver resolves, read with the
   service's own Python: which class provides `revert_to_snapshot` and `_revert_to_snapshot`,
   and whether Cinder's `NfsDriver` has `RevertToSnapshotMixin`. `the driver's own
-  revert_to_snapshot decides` is 3.0.12; `Cinder's NFS revert` is the Dec Cinder without it;
-  `Cinder's generic copy` is the Aug Cinder without it.
+  revert_to_snapshot decides` is 3.0.12; `Cinder's NFS revert` is the PCD 2026.12 Cinder
+  without it; `Cinder's generic copy` is the PCD 2026.8 Cinder without it.
 - `### ... create volumes`: each volume's file format, size, first 4 bytes (`514649fb` is
   qcow2) and format record. These decide which check uses which volume.
 - Per check: `file at snapshot time` and `file before the revert` as
@@ -177,5 +181,5 @@ Then remove `/root/vme29-lab` on the cinder-volume host. Replace `vme29` with yo
 
 | Date | Lab | Driver | V1 | V2 | V3 | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
-| 2026-11-29 | lab B, PCD 2026.12 (Dec), `vmstore_qcow2_volumes = false` | 3.0.12 with this change (b441f77) | PASS | SKIP | SKIP | V1 reverted by Cinder's generic copy, md5 equal to the file at snapshot time; the same Cinder failed every revert with 3.0.11 (missing `.info` file). V2: no qcow2 files with the option off. V3: 3.0.12 records image volumes raw. Cleanup complete. |
-| 2026-11-29 | lab A, PCD 2026.8 (Aug P2), `vmstore_qcow2_volumes = true` | 3.0.12 with this change | PASS | PASS | SKIP | V1 on the image volume (raw file recorded raw): reverted byte-exact. V2: refused, volume `error`, qcow2 file unchanged (md5, 1074135040 bytes, `qemu-img check` clean); with 3.0.9 the same revert cut the file to 1073741824 bytes. V3: 3.0.12 records image volumes raw. Cleanup complete. |
+| 2026-11-29 | lab B, PCD 2026.12, `vmstore_qcow2_volumes = false` | 3.0.12 with this change (b441f77) | PASS | SKIP | SKIP | V1 reverted by Cinder's generic copy, md5 equal to the file at snapshot time; the same Cinder failed every revert with 3.0.11 (missing `.info` file). V2: no qcow2 files with the option off. V3: 3.0.12 records image volumes raw. Cleanup complete. |
+| 2026-11-29 | lab A, PCD 2026.8, `vmstore_qcow2_volumes = true` | 3.0.12 with this change | PASS | PASS | SKIP | V1 on the image volume (raw file recorded raw): reverted byte-exact. V2: refused, volume `error`, qcow2 file unchanged (md5, 1074135040 bytes, `qemu-img check` clean); with 3.0.9 the same revert cut the file to 1073741824 bytes. V3: 3.0.12 records image volumes raw. Cleanup complete. |
