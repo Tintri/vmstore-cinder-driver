@@ -78,6 +78,8 @@ class VmstoreException(exception.VolumeDriverException):
         message = ('%(causeDetails)s (source: %(source)s, '
                    'typeId: %(typeId)s, code: %(code)s)') % kwargs
         self.code = kwargs['code']
+        # VMstore's reason, for messages that quote it (VME-48).
+        self.cause_details = kwargs['causeDetails']
         del kwargs['causeDetails']
         super(VmstoreException, self).__init__(message)
 
@@ -247,10 +249,11 @@ class VmstoreCinderRefresh(VmstoreCollections):
         self.subj = 'cinderRefresh'
 
     def create(self, payload=None):
-        """Ask VMstore to refresh the hypervisor: one request, not retried.
+        """Ask VMstore to refresh the hypervisor.
 
-        Overrides base create() to use _execute_strict, which raises any
-        failure at once instead of retrying it. The caller,
+        Overrides base create() to use _execute_strict, which retries only
+        failures that another attempt can fix, with its own budget
+        (vmstore_refresh_retry_count), and then raises. The caller,
         refresh_hypervisor, logs the failure and goes on.
         """
         LOG.debug('Create %s: %s', self.subj, payload)
@@ -316,6 +319,7 @@ class VmstoreProxy(object):
         self.password = conf.vmstore_password
         self.backend = backend
         self.retries = conf.vmstore_rest_retry_count
+        self.refresh_retries = conf.vmstore_refresh_retry_count
         self.backoff = conf.vmstore_rest_backoff_factor
         self.timeout = (conf.vmstore_rest_connect_timeout,
                         conf.vmstore_rest_read_timeout)
@@ -384,24 +388,56 @@ class VmstoreProxy(object):
             message=_('All %s retries exhausted for %s') % (self.retries, info))
 
     def _execute_strict(self, method, path, payload=None):
-        """Send one request and raise on any failure, without retrying.
+        """Send a request with its own retry budget, refresh_retries.
 
-        Used by VmstoreCinderRefresh. Unlike _execute there is no retry, no
-        backoff and no new login on 401. A request that gets no answer
-        raises RESOURCE_NOT_FOUND; an error answer raises VMstore's error.
+        Used by VmstoreCinderRefresh. Up to refresh_retries more attempts
+        (vmstore_refresh_retry_count; a negative value means none), each
+        after delay() and update_host() as in _execute, when the request
+        gets no answer (a connection error or a connect timeout) or gets
+        HTTP 429 (VMstore's refresh queue is full) or a 5xx answer. Raised
+        at once: other 4xx answers, TLS errors, and a read timeout: VMstore
+        queues the refresh and answers at once, so a read timeout means it
+        has the request, and another attempt could wait
+        vmstore_rest_read_timeout again. A 401 logs in again and resends
+        once within the attempt, as _attempt does.
 
-        vmstore_refresh_retry_count is not read: this method has raised on
-        the first failure since 3.0.10, so the option never added an
-        attempt (VME-48).
+        The error raised after the last attempt has the same form as with
+        one attempt: no answer raises RESOURCE_NOT_FOUND, an error answer
+        raises VMstore's error. Before VME-48 the first failure was raised
+        at once, so the option never added an attempt.
         """
-        try:
-            response = self._send_raw(method, path, payload)
-        except Exception as exc:
-            raise VmstoreException(str(exc), code='RESOURCE_NOT_FOUND')
-        content = self._parse_content(response)
-        if not response.ok:
-            raise VmstoreException(content)
-        return content
+        attempts = max(self.refresh_retries, 0) + 1
+        info = '%s %s' % (method.upper(), self.url(path))
+        for attempt in range(1, attempts + 1):
+            if attempt > 1:
+                self.delay(attempt - 1)
+                self.update_host()
+            try:
+                response = self._send_raw(method, path, payload)
+                if (response.status_code == requests.codes.unauthorized
+                        and self._auth()):
+                    response = self._send_raw(method, path, payload)
+            except Exception as exc:
+                error = VmstoreException(str(exc), code='RESOURCE_NOT_FOUND')
+                retriable = (
+                    isinstance(exc, requests.exceptions.ConnectionError)
+                    and not isinstance(exc, requests.exceptions.SSLError))
+            else:
+                if response.ok:
+                    return self._parse_content(response)
+                retriable = (
+                    response.status_code == requests.codes.too_many_requests
+                    or response.status_code >= requests.codes.server_error)
+                try:
+                    error = VmstoreException(self._parse_content(response))
+                except VmstoreException as parse_error:
+                    error = parse_error
+            if not retriable or attempt == attempts:
+                raise error
+            LOG.warning('%(info)s failed (attempt %(attempt)s of '
+                        '%(attempts)s), retrying: %(err)s',
+                        {'info': info, 'attempt': attempt,
+                         'attempts': attempts, 'err': error})
 
     def _attempt(self, method, path, payload=None):
         """Single attempt: send request, re-auth on 401, collect response."""

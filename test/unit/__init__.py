@@ -43,3 +43,12 @@ SHARED_WITH_LIVE_FILE_ERROR = {
                      'volume-1. Reason: Cannot delete the shared snapshot '
                      'because its live VM is still present'),
 }
+
+# VMstore's answer when its filesystem service is not running: the same
+# code, with the reason alone in causeDetails (VME-48).
+FILESYSTEM_NOT_RUNNING_ERROR = {
+    'typeId': 'com.tintri.api.rest.v310.dto.domain.beans.TintriError',
+    'code': 'ERR-API-3107',
+    'message': 'Delete snapshot failed.',
+    'causeDetails': 'Filesystem is not running.  Please retry',
+}

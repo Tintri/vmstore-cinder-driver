@@ -1181,10 +1181,12 @@ class VmstoreNfsDriver(nfs.NfsDriver):
                     try:
                         self.vmstore.snapshots.delete(snap_uuid)
                     except api.VmstoreException as e:
-                        LOG.warning('Failed to delete snapshot %(snap)s '
-                                    'for volume %(vol)s: %(err)s',
+                        LOG.warning('Could not delete VMstore snapshot '
+                                    '%(snap)s of volume %(vol)s (%(reason)s); '
+                                    'deleting the volume anyway, the '
+                                    'snapshot stays on VMstore.',
                                     {'snap': snap_uuid, 'vol': volume_id,
-                                     'err': e})
+                                     'reason': self._vmstore_reason(e)})
         except api.VmstoreException as e:
             LOG.warning('Failed to list snapshots for volume %(vol)s: %(err)s',
                         {'vol': volume_id, 'err': e})
@@ -1291,6 +1293,27 @@ class VmstoreNfsDriver(nfs.NfsDriver):
                 or 'VM is still present' in str(error))
 
     @staticmethod
+    def _vmstore_reason(error):
+        """Return VMstore's reason for a refused request, for messages.
+
+        VMstore puts it in causeDetails: after "Reason: " when the answer
+        names the object ("Failed to delete snapshot (ID=...) of VM ....
+        Reason: Cannot delete the shared snapshot because its live VM is
+        still present"), otherwise on its own ("Filesystem is not running.
+        Please retry").
+        """
+        details = getattr(error, 'cause_details', None) or str(error)
+        return ' '.join(details.rsplit('Reason:', 1)[-1].split())
+
+    @classmethod
+    def _snapshot_busy_message(cls, name, snap_uuid, error):
+        """Message for a snapshot delete VMstore refused (VME-48)."""
+        return (f'VMstore refused to delete snapshot {snap_uuid} for Cinder '
+                f'snapshot {name} ({cls._vmstore_reason(error)}). If volumes '
+                f'were created from this snapshot, delete them first; '
+                f'otherwise retry the delete later.')
+
+    @staticmethod
     def _snapshot_provider_id(snapshot):
         """Return the VMstore snapshot UUID recorded at create, or None."""
         provider_id = getattr(snapshot, 'provider_id', None)
@@ -1344,8 +1367,9 @@ class VmstoreNfsDriver(nfs.NfsDriver):
         VMstore can answer NotFound for a snapshot that still exists, for
         example while its VM association is broken (VMTS-279), so a
         NotFound is checked against a fresh listing. A snapshot that clones
-        still use is refused with SnapshotIsBusy: Cinder keeps it available
-        and the VMstore snapshot is deleted once its clones are gone.
+        still use is refused with SnapshotIsBusy, whose message quotes
+        VMstore's reason: Cinder keeps it available and the VMstore
+        snapshot is deleted once its clones are gone.
         Reporting success there left the VMstore snapshot on the array for
         good.
 
@@ -1365,11 +1389,10 @@ class VmstoreNfsDriver(nfs.NfsDriver):
             self.vmstore.snapshots.delete(snap_uuid, missing_ok=False)
         except api.VmstoreException as e:
             if self._snapshot_in_use(e):
-                LOG.warning(
-                    'Snapshot %(name)s (VMstore %(uuid)s) is still used by '
-                    'volumes created from it; delete those volumes first: '
-                    '%(err)s', {'name': name, 'uuid': snap_uuid, 'err': e})
-                raise exception.SnapshotIsBusy(snapshot_name=name)
+                msg = self._snapshot_busy_message(name, snap_uuid, e)
+                LOG.warning(msg)
+                raise exception.SnapshotIsBusy(message=msg,
+                                               snapshot_name=name)
             if e.code != 'RESOURCE_NOT_FOUND':
                 raise self._snapshot_delete_error(name, snap_uuid, e)
             remaining = self._find_vmstore_snapshot(name)
@@ -1429,7 +1452,11 @@ class VmstoreNfsDriver(nfs.NfsDriver):
             try:
                 self.delete_snapshot(snapshot)
                 update['status'] = fields.SnapshotStatus.DELETED
-            except exception.SnapshotIsBusy:
+            except exception.SnapshotIsBusy as busy:
+                LOG.warning('Group snapshot %(group_snapshot)s: snapshot '
+                            '%(snapshot)s stays available: %(err)s',
+                            {'group_snapshot': group_snapshot.id,
+                             'snapshot': snapshot.id, 'err': busy})
                 update['status'] = fields.SnapshotStatus.AVAILABLE
                 model_update['status'] = fields.GroupSnapshotStatus.ERROR
             except Exception as e:

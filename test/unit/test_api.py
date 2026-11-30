@@ -57,6 +57,16 @@ class VmstoreExceptionTestCase(test.TestCase):
         self.assertIn('TestSource', str(exc))
         self.assertIn('TestError', str(exc))
 
+    def test_exception_keeps_cause_details(self):
+        """VME-48: VMstore's reason stays available for messages."""
+        answer = api.VmstoreException(
+            {'code': 'ERR-API-3107', 'message': 'Delete snapshot failed.',
+             'causeDetails': 'Filesystem is not running.  Please retry'})
+        self.assertEqual('Filesystem is not running.  Please retry',
+                         answer.cause_details)
+        built = api.VmstoreException(code='ERR-API-3107', message='busy')
+        self.assertEqual('busy', built.cause_details)
+
     def test_exception_with_string_data(self):
         exc = api.VmstoreException('Simple error message')
         self.assertEqual('ERR_API', exc.code)
@@ -407,78 +417,161 @@ class VmstoreProxyExecuteTestCase(test.TestCase):
                 no_retry_codes=('RESOURCE_NOT_FOUND',))
         attempt.assert_called_once()
 
-    def test_execute_strict_raises_immediately_on_error(self):
-        bad_response = _make_response(503, {'message': 'unavailable'})
-        with mock.patch.object(self.proxy, '_send_raw', return_value=bad_response):
-            self.assertRaises(
-                api.VmstoreException,
-                self.proxy._execute_strict, 'post', 'cinder/host/refresh')
-
     def test_execute_strict_returns_on_success(self):
         good_response = _make_response(200, {'status': 'ok'})
         with mock.patch.object(self.proxy, '_send_raw', return_value=good_response):
             result = self.proxy._execute_strict('post', 'cinder/host/refresh')
         self.assertEqual({'status': 'ok'}, result)
 
-    # VME-48: _execute_strict sends one request. Its loop never retried.
+    # VME-48: _execute_strict retries the refresh with its own budget,
+    # vmstore_refresh_retry_count (1 in setUp). Before, it raised on the
+    # first failure.
 
-    def test_execute_strict_error_answer_sends_one_request(self):
-        bad = _make_response(500, {'code': 'ERR-API-0007',
-                                   'message': 'Internal error'})
+    def _strict_proxy(self, count):
+        self.conf.vmstore_refresh_retry_count = count
+        with mock.patch('requests.Session'):
+            proxy = api.VmstoreProxy('nfs', 'b', self.conf)
+        proxy.delay = mock.Mock(return_value=0)
+        proxy.update_host = mock.Mock()
+        return proxy
+
+    def _assert_retried_once_then_ok(self, first):
+        ok = _make_response(200, {'status': 'ok'})
         with mock.patch.object(self.proxy, '_send_raw',
-                               return_value=bad) as send:
-            exc = self.assertRaises(
-                api.VmstoreException, self.proxy._execute_strict,
+                               side_effect=[first, ok]) as send:
+            result = self.proxy._execute_strict(
                 'post', 'cinder/host/refresh', {'volumeId': 'v1'})
-        self.assertEqual('ERR-API-0007', exc.code)
-        self.assertIn('Internal error', str(exc))
-        send.assert_called_once_with(
-            'post', 'cinder/host/refresh', {'volumeId': 'v1'})
-        self.proxy.delay.assert_not_called()
-        self.proxy.update_host.assert_not_called()
+        self.assertEqual({'status': 'ok'}, result)
+        self.assertEqual(
+            [mock.call('post', 'cinder/host/refresh', {'volumeId': 'v1'})] * 2,
+            send.call_args_list)
+        self.proxy.delay.assert_called_once_with(1)
+        self.proxy.update_host.assert_called_once_with()
 
-    def test_execute_strict_no_answer_is_resource_not_found(self):
-        with mock.patch.object(
-                self.proxy, '_send_raw',
-                side_effect=requests.ConnectionError('refused')) as send:
+    def _assert_not_retried(self, answer):
+        with mock.patch.object(self.proxy, '_send_raw',
+                               side_effect=[answer]) as send:
             exc = self.assertRaises(
                 api.VmstoreException, self.proxy._execute_strict,
                 'post', 'cinder/host/refresh')
+        send.assert_called_once()
+        self.proxy.delay.assert_not_called()
+        self.proxy.update_host.assert_not_called()
+        return exc
+
+    def test_execute_strict_retries_connection_error(self):
+        self._assert_retried_once_then_ok(
+            requests.exceptions.ConnectionError('refused'))
+
+    def test_execute_strict_retries_connect_timeout(self):
+        self._assert_retried_once_then_ok(
+            requests.exceptions.ConnectTimeout('connect timed out'))
+
+    def test_execute_strict_retries_429_refresh_queue_full(self):
+        self._assert_retried_once_then_ok(
+            _make_response(429, {'message': 'Too many requests'}))
+
+    def test_execute_strict_retries_503(self):
+        self._assert_retried_once_then_ok(
+            _make_response(503, {'code': 'ERR-API-9140',
+                                 'message': 'System upgrading'}))
+
+    def test_execute_strict_does_not_retry_400(self):
+        exc = self._assert_not_retried(
+            _make_response(400, {'code': 'ERR-API-0006',
+                                 'message': 'Request improperly formatted'}))
+        self.assertEqual('ERR-API-0006', exc.code)
+
+    def test_execute_strict_does_not_retry_read_timeout(self):
+        """VMstore has the request; another wait could be as long."""
+        exc = self._assert_not_retried(
+            requests.exceptions.ReadTimeout('read timed out'))
+        self.assertEqual('RESOURCE_NOT_FOUND', exc.code)
+
+    def test_execute_strict_does_not_retry_tls_error(self):
+        exc = self._assert_not_retried(
+            requests.exceptions.SSLError('certificate verify failed'))
+        self.assertEqual('RESOURCE_NOT_FOUND', exc.code)
+
+    def test_execute_strict_count_2_gives_3_attempts(self):
+        proxy = self._strict_proxy(2)
+        answers = [_make_response(503, {'code': 'ERR-API-9140',
+                                        'message': 'System upgrading %d' % n})
+                   for n in range(3)]
+        with mock.patch.object(proxy, '_send_raw',
+                               side_effect=answers) as send:
+            exc = self.assertRaises(
+                api.VmstoreException, proxy._execute_strict,
+                'post', 'cinder/host/refresh')
+        self.assertEqual(3, send.call_count)
+        self.assertEqual([mock.call(1), mock.call(2)],
+                         proxy.delay.call_args_list)
+        self.assertEqual(2, proxy.update_host.call_count)
+        # The last answer is raised as VMstore sent it, as with one attempt.
+        self.assertEqual('ERR-API-9140', exc.code)
+        self.assertIn('System upgrading 2', str(exc))
+
+    def test_execute_strict_negative_count_gives_one_attempt(self):
+        """A negative count used to skip the loop: no request at all."""
+        proxy = self._strict_proxy(-1)
+        ok = _make_response(200, {'status': 'ok'})
+        with mock.patch.object(proxy, '_send_raw', return_value=ok) as send:
+            result = proxy._execute_strict('post', 'cinder/host/refresh')
+        self.assertEqual({'status': 'ok'}, result)
+        send.assert_called_once()
+
+        failed = _make_response(503, {'message': 'unavailable'})
+        with mock.patch.object(proxy, '_send_raw',
+                               return_value=failed) as send:
+            self.assertRaises(api.VmstoreException, proxy._execute_strict,
+                              'post', 'cinder/host/refresh')
+        send.assert_called_once()
+        proxy.delay.assert_not_called()
+
+    def test_execute_strict_last_no_answer_raises_resource_not_found(self):
+        refused = requests.exceptions.ConnectionError('refused')
+        with mock.patch.object(self.proxy, '_send_raw',
+                               side_effect=[refused, refused]) as send:
+            exc = self.assertRaises(
+                api.VmstoreException, self.proxy._execute_strict,
+                'post', 'cinder/host/refresh')
+        self.assertEqual(2, send.call_count)
         self.assertEqual('RESOURCE_NOT_FOUND', exc.code)
         self.assertIn('refused', str(exc))
-        send.assert_called_once()
-        self.proxy.delay.assert_not_called()
-        self.proxy.update_host.assert_not_called()
 
-    def test_execute_strict_does_not_log_in_again_on_401(self):
-        unauthorized = _make_response(401, {'code': 'ERR-API-0104',
-                                            'message': 'Invalid session'})
+    def test_execute_strict_last_unreadable_answer_raises_parse_error(self):
+        """A 5xx without JSON is retried, then raised as before."""
+        html = _make_response(503)
+        html.content = b'<html>Service Unavailable</html>'
         with mock.patch.object(self.proxy, '_send_raw',
-                               return_value=unauthorized) as send, \
-                mock.patch.object(self.proxy, '_auth') as auth:
+                               side_effect=[html, html]) as send:
             exc = self.assertRaises(
                 api.VmstoreException, self.proxy._execute_strict,
                 'post', 'cinder/host/refresh')
+        self.assertEqual(2, send.call_count)
+        self.assertEqual('INVALID_ARGUMENT', exc.code)
+
+    def test_execute_strict_logs_in_again_on_401(self):
+        unauthorized = _make_response(401, {'code': 'ERR-API-0104',
+                                            'message': 'Invalid session'})
+        ok = _make_response(200, {'status': 'ok'})
+        with mock.patch.object(self.proxy, '_send_raw',
+                               side_effect=[unauthorized, ok]) as send, \
+                mock.patch.object(self.proxy, '_auth',
+                                  return_value=True) as auth:
+            result = self.proxy._execute_strict('post', 'cinder/host/refresh')
+        self.assertEqual({'status': 'ok'}, result)
+        auth.assert_called_once_with()
+        self.assertEqual(2, send.call_count)
+        # The resend is part of the same attempt, as in _attempt.
+        self.proxy.delay.assert_not_called()
+
+    def test_execute_strict_401_after_failed_login_is_raised(self):
+        unauthorized = _make_response(401, {'code': 'ERR-API-0104',
+                                            'message': 'Invalid session'})
+        with mock.patch.object(self.proxy, '_auth', return_value=False):
+            exc = self._assert_not_retried(unauthorized)
         self.assertEqual('ERR-API-0104', exc.code)
-        send.assert_called_once()
-        auth.assert_not_called()
-
-    def test_execute_strict_ignores_refresh_retry_count(self):
-        """One request whatever vmstore_refresh_retry_count says.
-
-        A negative count used to skip the loop: no request was sent and the
-        refresh failed.
-        """
-        good = _make_response(200, {'status': 'ok'})
-        for count in (-1, 0, 3):
-            self.conf.vmstore_refresh_retry_count = count
-            with mock.patch('requests.Session'):
-                proxy = api.VmstoreProxy('nfs', 'b', self.conf)
-            with mock.patch.object(proxy, '_send_raw',
-                                   return_value=good) as send:
-                result = proxy._execute_strict('post', 'cinder/host/refresh')
-            self.assertEqual({'status': 'ok'}, result, 'count %s' % count)
-            self.assertEqual(1, send.call_count, 'count %s' % count)
 
 
 class VmstoreSnapshotDeleteSharedTestCase(test.TestCase):
