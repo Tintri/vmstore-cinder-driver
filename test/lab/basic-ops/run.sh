@@ -14,8 +14,11 @@
 # GET /api/v310/vm (the instance as a VM). The helper polls with GET requests only, never a
 # refresh, so the time measures VMstore with nothing but the driver's own refresh at create.
 # A check that times out (DISCOVER_TIMEOUT, GONE_TIMEOUT) is followed by one hypervisor
-# refresh on VMstore (REFRESH=hypervisor, the default; logged) and a second look
-# (REFRESH_TIMEOUT): each row says which of the two it needed.
+# refresh on VMstore (REFRESH=hypervisor, the default; logged) and a second look that lasts
+# until VIEW_LIMIT s after the step (at least REFRESH_TIMEOUT s): VMstore's full inventory
+# runs every 9 minutes and some changes (a deleted detached volume, an attached disk under
+# its instance) only show after it, or after the next one when the change came while an
+# inventory was running. Each row says which it needed and how long it took.
 #
 # Creates only objects named <PREFIX>-* (one VM, a private flavor, six volumes, one
 # snapshot; IDs recorded at creation) and deletes them on exit, including on failure or
@@ -37,10 +40,11 @@ CINDER_LOG=${CINDER_LOG:-/var/log/pf9/cindervolume-base.log}   # cinder-volume l
 DISCOVER_TIMEOUT=${DISCOVER_TIMEOUT:-120}   # s VMstore gets to show a volume, an attachment or a VM, before a refresh
 GONE_TIMEOUT=${GONE_TIMEOUT:-120}           # s VMstore gets to drop a deleted volume or VM, before a refresh
 REFRESH=${REFRESH:-hypervisor}              # hypervisor: one hypervisor refresh after a timed-out check; none: never
-REFRESH_TIMEOUT=${REFRESH_TIMEOUT:-60}      # s to look again after that refresh
+REFRESH_TIMEOUT=${REFRESH_TIMEOUT:-60}      # s at least to look again after that refresh
+VIEW_LIMIT=${VIEW_LIMIT:-1200}              # s from the step to the last look: two 9-minute VMstore inventories, with margin
 STATS_TIMEOUT=${STATS_TIMEOUT:-300}         # s for the pool statistics to match the share (B18)
 OVERSIZE_GB=${OVERSIZE_GB:-100000}          # B10: an in-use extend to this size must be refused
-for v in DISCOVER_TIMEOUT GONE_TIMEOUT REFRESH_TIMEOUT STATS_TIMEOUT OVERSIZE_GB; do
+for v in DISCOVER_TIMEOUT GONE_TIMEOUT REFRESH_TIMEOUT VIEW_LIMIT STATS_TIMEOUT OVERSIZE_GB; do
   [[ "${!v}" =~ ^[0-9]+$ ]] || { echo "$v must be a whole number"; exit 2; }
 done
 case "$REFRESH" in hypervisor | none) ;; *) echo "REFRESH must be hypervisor or none"; exit 2 ;; esac
@@ -53,7 +57,8 @@ START_EPOCH=$(date +%s)
 LOG_SINCE="awk -v s=\"\$(date -d @$START_EPOCH '+%Y-%m-%d %H:%M:%S')\" 'substr(\$0,1,19) >= s'"
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/$PREFIX-lab.XXXXXX")
 exec > >(tee "$OUT/run.log") 2>&1
-SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
+# Keepalives: a VMstore check can sit silent on its ssh session for up to VIEW_LIMIT s.
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6"
 UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 GIB=1073741824
 PAT="5a@0+16M a5@1008M+16M"   # written into B1's file before the snapshot and the clones
@@ -70,9 +75,10 @@ clean() { tr '|\n' '/ ' | sed 's/  */ /g; s/ *$//' | cut -c1-300; }   # text saf
 
 # Status of a volume or snapshot from `show` output: the status, "deleted" when the API says
 # it does not exist, "unknown" otherwise (CLI or network trouble never counts as deleted).
+# Newer clients say "No Server found for <id>" for a deleted server.
 st_of() { local l; l=$(grep -v '^ *$' <<<"$1" | tail -1)
   if [[ "$l" =~ ^[a-z_-]+$ ]]; then echo "$l"
-  elif grep -qiE 'no (volume|snapshot|server) with a name or id|could not be found|HTTP 404' <<<"$1"; then echo deleted
+  elif grep -qiE 'no (volume|snapshot|server) with a name or id|no [a-z]+ found for|could not be found|HTTP 404' <<<"$1"; then echo deleted
   else echo unknown; fi; }
 vstat() { st_of "$(cli "openstack volume show $1 -f value -c status")"; }
 sstat() { st_of "$(cli "openstack volume snapshot show $1 -f value -c status")"; }
@@ -138,18 +144,64 @@ gsize() { # VM, name_id -> bytes, or empty
 hmp() { # VM, name_id, qemu-io command -> DEVICE line and qemu-io output
   on "$SRC_COMPUTE_SSH" "bash -s -- '$1' 'volume-$2' '$3'" <<'EOF' | tr -d '\r'
 vm=$1; f=$2; cmd=$3
+# A locale the ssh client sends but the host lacks (LC_CTYPE=UTF-8 from macOS) makes virsh
+# print "setlocale: ..." on stderr, which would look like an answer below.
+export LC_ALL=C
+# qemu-io -d needs the device that holds the disk's block backend, which depends on the bus:
+# virtio-scsi, IDE and SATA disks hold it on the device libvirt names (the alias); a virtio-blk
+# disk (Nova's default) holds it on the alias's child, <alias>/virtio-backend. Ask QEMU first:
+# QMP query-block gives each backend's device as a QOM path (qdev; QEMU 2.10 or later). Then
+# try the alias and its virtio child. The first candidate that completes the command is used.
+q=$(virsh qemu-monitor-command "$vm" '{"execute":"query-block"}' 2>/dev/null | python3 -c '
+import json, sys
+try:
+    blocks = json.load(sys.stdin).get("return", [])
+except ValueError:
+    blocks = []
+for block in blocks:
+    inserted = block.get("inserted") or {}
+    names = [inserted.get("file") or "", (inserted.get("image") or {}).get("filename") or ""]
+    if block.get("qdev") and any(sys.argv[1] in name for name in names):
+        print(block["qdev"])
+        break
+' "$f" 2>/dev/null)
 a=$(virsh dumpxml "$vm" 2>/dev/null | awk -v f="$f" '
   /<disk / {d = 1; s = 0; a = ""}
   d && /<source / && index($0, f) {s = 1}
   d && /<alias name=/ {a = $0; sub(/.*<alias name=./, "", a); sub(/[^a-zA-Z0-9_-].*/, "", a)}
   /<\/disk>/ {if (s && a != "") {print a; exit} d = 0}')
-[ -n "$a" ] || { echo "ERROR no disk $f in domain $vm"; exit 0; }
-echo "DEVICE $a"
-virsh qemu-monitor-command "$vm" --hmp "qemu-io -d $a \"$cmd\"" 2>&1
+[ -n "$q$a" ] || { echo "ERROR no disk $f in domain $vm"; exit 0; }
+# Where the report goes depends on the QEMU version: some answer on the monitor, others
+# (QEMU 8.2, for one) print it on QEMU's stdout, which libvirt keeps in the domain log. An
+# error (wrong device) always comes back on the monitor. So: a device that gives an error is
+# skipped; the first one that answers with a report, or with nothing, ran the command, and an
+# empty answer is looked up in the domain log's new lines.
+dom=$(virsh domname "$vm" 2>/dev/null) || dom=; dom=${dom:-$vm}
+log=/var/log/libvirt/qemu/$dom.log
+re='(wrote|read) [0-9]+/[0-9]+ bytes'
+r=; d=; src=none
+for c in $q ${a:+$a $a/virtio-backend}; do
+  d=$c; n0=0; [ -r "$log" ] && n0=$(wc -l <"$log")
+  r=$(virsh qemu-monitor-command "$vm" --hmp "qemu-io -d $c \"$cmd\"" 2>&1 | grep -v '^setlocale: ')
+  if grep -qE "$re|Pattern verification failed" <<<"$r"; then src=monitor; break; fi
+  [ -z "$(tr -d '[:space:]' <<<"$r")" ] || continue
+  if [ -r "$log" ]; then
+    src="domain log $log"
+    for _ in $(seq 1 20); do
+      r=$(tail -n +"$((n0 + 1))" "$log" | grep -E 'bytes at offset|Pattern verification failed|failed: |ops; ')
+      grep -qE "$re" <<<"$r" && break
+      sleep 0.5
+    done
+  fi
+  break
+done
+echo "DEVICE $d${q:+ (query-block: $q)}"; echo "REPORT $src"; echo "$r"
 EOF
 }
-hmp_ok() { # qemu-io output, bytes -> 0 when the write or read of that many bytes completed and matched
+hmp_ok() { # hmp output, bytes -> 0 when the write or read of that many bytes completed and matched
   ! grep -q 'Pattern verification failed' <<<"$1" && grep -qE "(wrote|read) $2/$2 bytes" <<<"$1"; }
+hmp_quiet() { # hmp output -> 0 when the command ran without an error but QEMU's report was not found
+  [ -z "$(grep -vE '^(DEVICE|REPORT) ' <<<"$1" | tr -d '[:space:]')" ]; }
 
 # What the driver logged for volumes since START: hypervisor refreshes it sent (at create, or
 # after a virtual disk lookup that found nothing) and failed lookups.
@@ -166,7 +218,7 @@ drv_log() { # volume IDs -> one phrase
 
 # VMstore view. view <kind> <since epoch> <helper options> <IDs...>: wait without any refresh
 # for every ID to reach the state, then (REFRESH=hypervisor) one hypervisor refresh and a second
-# look. Returns 0 when all reached it; VIEW says how, for the row.
+# look until VIEW_LIMIT s after the step. Returns 0 when all reached it; VIEW says how, for the row.
 REFRESHES=0; VIEW=
 view_what() { local x
   case "$1" in
@@ -178,8 +230,11 @@ view_what() { local x
 view_time() { awk '$1 == "WAIT" && $4 == "ok" {s = $5; sub(/^s=/, "", s); if (s + 0 > m) m = s + 0; if ($6 != "first=yes") l = 1}
   END {if (l) printf "after %d s", m; else printf "at the first check, %d s", m}' <<<"$1"; }
 view_last() { awk '$1 == "WAIT" && $4 != "ok" {$1 = $2 = $3 = $4 = $5 = ""; sub(/^ +/, ""); print; exit}' <<<"$1" | clean; }
+view_secs() { awk '$1 == "WAIT" && $4 == "ok" {s = $5; sub(/^s=/, "", s); if (s + 0 > m) m = s + 0} END {print m + 0}' <<<"$1"; }
+view_left() { # kind -> what the IDs that missed still look like
+  case "$1" in gone | vm-gone) echo "still listed" ;; under) echo "not under the instance" ;; *) echo "not listed" ;; esac; }
 view() {
-  local kind=$1 since=$2 opts=$3 tmo o miss r t
+  local kind=$1 since=$2 opts=$3 tmo o miss r t left how n
   shift 3
   tmo=$DISCOVER_TIMEOUT; case "$kind" in *gone) tmo=$GONE_TIMEOUT ;; esac
   # shellcheck disable=SC2086  # $opts holds zero or two words
@@ -188,22 +243,25 @@ view() {
   grep -qx END <<<"$o" || { VIEW="VMstore check failed ($(grep -m1 '^ERROR' <<<"$o" | clean))"; return 1; }
   miss=$(awk '$1 == "WAIT" && $4 != "ok" {print $3}' <<<"$o" | paste -sd' ' -)
   [ -z "$miss" ] && { VIEW="$(view_what "$kind" $#) with no refresh from this run ($(view_time "$o"))"; return 0; }
-  if [ "$REFRESH" != hypervisor ]; then
-    VIEW="$(view_what "$kind" $#): not within $tmo s ($(view_last "$o"); REFRESH=none)"; return 1
-  fi
-  echo "  $(ts) not within $tmo s: hypervisor refresh on VMstore"
-  r=$(helper refresh); grep -E '^(REFRESH|ERROR)' <<<"$r" | sed 's/^/  vmstore: /'
-  REFRESHES=$((REFRESHES + 1)); t=$(date +%s)
-  if ! grep -qx END <<<"$r" || grep -q ' error=' <<<"$r"; then
-    VIEW="$(view_what "$kind" $#): not within $tmo s, and the hypervisor refresh failed ($(grep -m1 -E 'error=|^ERROR' <<<"$r" | clean))"; return 1
-  fi
+  if [ "$REFRESH" = hypervisor ]; then
+    echo "  $(ts) not within $tmo s: hypervisor refresh on VMstore"
+    r=$(helper refresh); grep -E '^(REFRESH|ERROR)' <<<"$r" | sed 's/^/  vmstore: /'
+    REFRESHES=$((REFRESHES + 1))
+    if ! grep -qx END <<<"$r" || grep -q ' error=' <<<"$r"; then
+      VIEW="expected: $(view_what "$kind" $#); not within $tmo s, and the hypervisor refresh failed ($(grep -m1 -E 'error=|^ERROR' <<<"$r" | clean))"; return 1
+    fi
+    how="after a hypervisor refresh at $(($(date +%s) - since)) s"
+  else how="with no refresh from this run (REFRESH=none)"; fi
+  t=$(date +%s); left=$((since + VIEW_LIMIT - t)); [ "$left" -ge "$REFRESH_TIMEOUT" ] || left=$REFRESH_TIMEOUT
+  echo "  $(ts) looking again for up to $left s (VMstore's full inventory runs every 9 minutes)"
   # shellcheck disable=SC2086  # $opts and $miss are lists of words
-  o=$(helper --timeout "$REFRESH_TIMEOUT" --since "$t" $opts wait "$kind" $miss)
-  grep -E '^(WAIT|ERROR)' <<<"$o" | sed 's/^/  vmstore after the refresh: /'
+  o=$(helper --timeout "$left" --since "$since" $opts wait "$kind" $miss)
+  grep -E '^(WAIT|ERROR)' <<<"$o" | sed 's/^/  vmstore, second look: /'
   if grep -qx END <<<"$o" && [ -z "$(awk '$1 == "WAIT" && $4 != "ok"' <<<"$o")" ]; then
-    VIEW="$(view_what "$kind" $#) only after a hypervisor refresh (not within $tmo s; $(view_time "$o") after the refresh)"; return 0
+    VIEW="$(view_what "$kind" $#) only $how (not within $tmo s; at $(view_secs "$o") s after the step)"; return 0
   fi
-  VIEW="$(view_what "$kind" $#): not within $tmo s, nor $REFRESH_TIMEOUT s after a hypervisor refresh ($(view_last "$o"))"; return 1; }
+  n=$(awk '$1 == "WAIT" && $4 != "ok"' <<<"$o" | wc -l | tr -d ' ')
+  VIEW="expected: $(view_what "$kind" $#); not reached within $(($(date +%s) - since)) s of the step, $how ($n of $# $(view_left "$kind"): $(view_last "$o"))"; return 1; }
 
 running_version() { # driver_version the scheduler reports for pools of BACKEND (needs python-cinderclient)
   cli "cinder get-pools --detail" | awk -F'|' -v b="@$BACKEND#" '
@@ -263,7 +321,7 @@ precheck() {
     if [ -n "$(on "$h" "test -r $CINDER_LOG && echo ok" | grep -x ok)" ]; then LOG_OK=1
     else echo "  warning: no readable $CINDER_LOG on $h (set CINDER_LOG): driver refresh counts and B19 miss that host"; fi
   done
-  echo "  VMstore checks: DISCOVER_TIMEOUT=$DISCOVER_TIMEOUT s, GONE_TIMEOUT=$GONE_TIMEOUT s, REFRESH=$REFRESH (then $REFRESH_TIMEOUT s)"
+  echo "  VMstore checks: DISCOVER_TIMEOUT=$DISCOVER_TIMEOUT s, GONE_TIMEOUT=$GONE_TIMEOUT s, REFRESH=$REFRESH, then looking until VIEW_LIMIT=$VIEW_LIMIT s after the step (at least $REFRESH_TIMEOUT s)"
   [ $bad = 0 ] || exit 2
   echo "  ok"
 }
@@ -416,7 +474,9 @@ b9() {
     g=$(gsize "$VM" "$n"); echo "  disk size the guest sees (virsh domblkinfo): ${g:-not found}"
     [ "$g" = "$GIB" ] || fail "guest sees ${g:-no disk}, expected $GIB bytes"
     o=$(hmp "$VM" "$n" "write -P 0xc3 64M 16M"); sed 's/^/  qemu-io in the VM: /' <<<"$o"
-    if hmp_ok "$o" 16777216; then HMPW=1; else fail "write through the hypervisor failed ($(grep -v '^DEVICE' <<<"$o" | head -2 | clean))"; fi
+    if hmp_ok "$o" 16777216; then HMPW=1
+    elif hmp_quiet "$o"; then HMPW=1; note "QEMU's report of the write (not on the monitor nor in the domain log; the file check after detach decides)"
+    else fail "write through the hypervisor failed ($(grep -vE '^(DEVICE|REPORT) ' <<<"$o" | head -2 | clean))"; fi
   else note "guest disk size and data through the hypervisor (no SRC_COMPUTE_SSH)"; fi
   if view under "$t" "--instance $VM" "$E"; then v=$VIEW; else fail "$VIEW"; fi
   s=$(detach "$E"); echo "  detach: $s"
@@ -432,7 +492,9 @@ b9() {
   else ATT=1
     if [ "$HMPW" = 1 ]; then
       o=$(hmp "$VM" "$n" "read -P 0xc3 64M 16M"); sed 's/^/  qemu-io in the VM: /' <<<"$o"
-      hmp_ok "$o" 16777216 || fail "next attach does not read the data back ($(grep -v '^DEVICE' <<<"$o" | head -2 | clean))"
+      if hmp_ok "$o" 16777216; then :
+      elif hmp_quiet "$o"; then note "the read back through the next attach (QEMU's report not on the monitor nor in the domain log)"
+      else fail "next attach does not read the data back ($(grep -vE '^(DEVICE|REPORT) ' <<<"$o" | head -2 | clean))"; fi
     fi
   fi
   judge B9 "$tc" "attach and detach; guest sees 1 GiB; data written through the hypervisor read back from the file after detach and through the next attach; $v"; }

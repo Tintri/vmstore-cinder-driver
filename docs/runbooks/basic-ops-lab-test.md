@@ -127,10 +127,18 @@ When a check times out (`DISCOVER_TIMEOUT`, or `GONE_TIMEOUT` after a delete) an
 `GET /api/v310/datastore/default/hypervisorManagerConfig/<manager id>?refresh=true` for
 each OpenStack hypervisor manager (those of the driver's `vmstore_refresh_openstack_region`
 when it is set). This is what Refresh does in the VMstore UI; the call returns when the
-refresh is complete. It then looks again for `REFRESH_TIMEOUT` s. The row reads "with no
-refresh from this run (... s)" or "only after a hypervisor refresh (not within ... s; ... s
-after the refresh)". A check that is still not met then fails. Every refresh is logged
-(`vmstore: REFRESH manager=...`) and counted in the summary line.
+refresh is complete. It then looks again until `VIEW_LIMIT` s (1200, 20 minutes) after the
+step, and at least `REFRESH_TIMEOUT` s. VMstore's full inventory runs every 9 minutes, and
+some changes only show after it: in the first lab runs (PCD 2026.8, VMstore 6.0.3.2), a deleted detached
+volume stayed listed for minutes after a hypervisor refresh, and an attached data volume did
+not move under its instance VM. A change made while an inventory is running can wait for the
+next one: four volumes deleted in one step were still listed 13 minutes later and gone
+afterwards, while single deletes took 9 to 11 minutes. 20 minutes covers two inventories
+with margin. The row reads
+"with no refresh from this run (... s)" or "only after a hypervisor refresh at ... s (not
+within ... s; at ... s after the step)". A check that is still not met then fails, and the
+row says "expected: ...; not reached within ... s of the step" with how many IDs missed.
+Every refresh is logged (`vmstore: REFRESH manager=...`) and counted in the summary line.
 
 Times are seconds from the moment the script saw the volume `available` (or deleted), on
 the helper host's clock; the script's own polling of Cinder adds up to 10 s.
@@ -163,14 +171,14 @@ the helper host's clock; the script's own polling of Cinder adds up to 10 s.
 ```bash
 cd test/lab/basic-ops
 cp lab.env.example my-lab.env     # edit hosts, volume type, image, PREFIX
-./run.sh my-lab.env               # about 20 to 40 minutes, longer when checks wait for VMstore
+./run.sh my-lab.env               # about 30 minutes; up to about 90 when checks wait for VMstore's inventory
 ```
 
 Run it from a workstation; it drives everything over ssh. Output goes to the terminal and to
 a log file under `$TMPDIR` (path printed at the end). Settings (environment or env file):
 `DISCOVER_TIMEOUT` (120), `GONE_TIMEOUT` (120), `REFRESH` (`hypervisor` or `none`),
-`REFRESH_TIMEOUT` (60), `STATS_TIMEOUT` (300), `OVERSIZE_GB` (100000). To see whether
-VMstore's own 9-minute refresh is enough, run with `DISCOVER_TIMEOUT=600 GONE_TIMEOUT=600`.
+`REFRESH_TIMEOUT` (60), `VIEW_LIMIT` (1200), `STATS_TIMEOUT` (300), `OVERSIZE_GB` (100000).
+To see what VMstore's own inventory does without the run's refresh, run with `REFRESH=none`.
 
 Exit codes: `0` every check passed (SKIP allowed), `1` a check failed, `2` precheck or
 setup problem (nothing tested).
@@ -203,7 +211,17 @@ setup problem (nothing tested).
   while it is detached (`basic_lab.py pattern write` refuses any volume not named
   `<PREFIX>-*` or not detached), and 16 MiB through the test VM's QEMU (`virsh
   qemu-monitor-command <vm> --hmp 'qemu-io -d <device> "write ..."'`, which libvirt marks as
-  a custom monitor command on that domain).
+  a custom monitor command on that domain). `<device>` is the device that holds the
+  disk's block backend, which depends on the disk bus: the run asks QEMU (QMP `query-block`,
+  read-only, QEMU 2.10 or later) and falls back to the libvirt alias, then
+  `<alias>/virtio-backend` (virtio-blk, Nova's default). The first device that takes the
+  command is used, so the data is written once. Where QEMU prints the result depends on its
+  version: some answer on the monitor, others (QEMU 8.2, for one) print it on QEMU's
+  standard output, which libvirt keeps in the domain log
+  (`/var/log/libvirt/qemu/<domain>.log`). The run reads the monitor first, then the log
+  lines written after the command. If neither has the report, the row says so under "not
+  checked" and the file check after detach decides whether the data went through. It works
+  on any VMstore: only the compute host's libvirt and QEMU are involved.
 - On VMstore: GET requests, plus the hypervisor refreshes described above. Nothing else.
 - The script lists all other servers, volumes and snapshots before and after, and reports
   any difference.
@@ -231,6 +249,11 @@ your `PREFIX`.
 | `warning: VMstore has no OpenStack hypervisor manager` | Register the cloud on VMstore (Keystone address, region, credentials): without it no volume is discovered. |
 | Every discovery check needs the refresh | The driver's refresh did not reach VMstore or found nothing: look for "Async hypervisor refresh failed" in the cinder-volume log, and check `vmstore_openstack_hostname` and `vmstore_refresh_openstack_region` against the manager registered on VMstore. |
 | B8 or B9 "under the instance VM" only after a refresh | Expected from the VMstore code: the driver's single-volume refresh files volumes as detached; only a full refresh (every 9 minutes, or the run's) puts an attached disk under its instance. |
+| B13 or B16 "no longer lists" only after several minutes | Seen in the first lab runs (PCD 2026.8, VMstore 6.0.3.2): a deleted detached volume left VMstore's list only at the full inventory, not after the run's hypervisor refresh, and a delete made during an inventory waited for the next one. The row passes within `VIEW_LIMIT` (two inventories) and gives the time. |
+| B9 "Device does not have a block device backend" | No candidate device took the command (query-block's device, the alias, `<alias>/virtio-backend`): check `virsh qemu-monitor-command <vm> '{"execute":"query-block"}'` on the compute host and python3 there. The row shows the last error. |
+| B9 "write through the hypervisor failed ()" (empty) | Runs before this fix: QEMU printed the report in the domain log, not on the monitor. Look for `wrote 16777216/16777216 bytes` in `/var/log/libvirt/qemu/<domain>.log` on the compute host. |
+| B9 "not checked: QEMU's report of the write" | The command ran but no report was found on the monitor or in the domain log (another log location, or the host's log is not readable). The file check after detach still decides. Runs before the locale fix also landed here, with `REPORT none` after three devices: virsh's "setlocale: No such file or directory" (a locale such as `LC_CTYPE=UTF-8` sent by a macOS ssh client) looked like an error answer. |
+| B12 "VM unknown after delete" | The CLI's answer for a deleted server was not recognised (for example "No Server found for <id>" from newer clients). |
 | `hypervisor refresh failed` | The VMstore user of the backend may not be allowed to refresh managers, or the REST version is older than v310.171. Run with `REFRESH=none`. |
 | B10 PASS "refused by the API" | The project's gigabytes quota refused it before the scheduler. Raise the quota to test the backend's capacity check. |
 | B18 SKIP | No python-cinderclient on the CLI host. |
@@ -240,8 +263,9 @@ your `PREFIX`.
 
 - What should count as "discovered": a virtual disk with the volume's UUID (what B1 to B7
   check), its VM, or the disk under the instance's VM once attached?
-- How long after a create should discovery take, with the driver's refresh and without it?
-  The defaults (120 s, then a refresh) are guesses until the first runs.
+- How long after a create, attach or delete should VMstore show it, with the driver's
+  refresh and without it? The run passes anything within 20 minutes (two 9-minute
+  inventories with margin) and reports the time; tighten `VIEW_LIMIT` once this is agreed.
 - Is the move of an attached disk to the instance VM expected only after a full refresh,
   and should a later single-volume refresh move it back to a synthetic VM?
 

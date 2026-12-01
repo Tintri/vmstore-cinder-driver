@@ -46,6 +46,7 @@ import json
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -61,6 +62,7 @@ from cinder.volume import configuration
 from cinder.volume import driver as volume_driver
 
 POLL = 3  # seconds between two VMstore checks of `wait`
+APPLIANCE_TIMEOUT = 60  # seconds per backend for appliance-info
 SPEC_RE = re.compile(r'^([0-9a-fA-F]{2})@([0-9]+[KMG]?)\+([0-9]+[KMG]?)$')
 UNITS = {'': 1, 'K': 1 << 10, 'M': 1 << 20, 'G': 1 << 30}
 QCOW2_MAGIC = b'QFI\xfb'
@@ -408,6 +410,30 @@ def cmd_refresh(client, conf):
     return bad
 
 
+class BackendTimeout(BaseException):
+    """Not an Exception: the driver's retry loops must not swallow it."""
+
+
+def on_alarm(_signum, _frame):
+    raise BackendTimeout()
+
+
+def api_version(client):
+    """REST API version the driver's client talks.
+
+    3.0.12 negotiates one (a string); older drivers use the fixed /api/v310
+    path, and api_version is not a string there.
+    """
+    value = getattr(client, 'api_version', None)
+    if isinstance(value, str) and value:
+        return value
+    try:
+        match = re.search(r'/api/(v[0-9.]+)', client.url(''))
+    except Exception:
+        match = None
+    return match.group(1) if match else 'unknown'
+
+
 def cmd_appliance_info(backend):
     errors = 0
     if backend:
@@ -423,7 +449,11 @@ def cmd_appliance_info(backend):
         if not backends:
             print('APPLIANCE backend=- error=no_VMstore_backend_enabled')
             return 1
+    # One VMstore that does not answer must not hang the others: a time limit
+    # per backend.
+    previous = signal.signal(signal.SIGALRM, on_alarm)
     for name in backends:
+        signal.alarm(APPLIANCE_TIMEOUT)
         try:
             client, conf = vmstore_client(name)
             info = client.get('appliance/default/info')
@@ -432,12 +462,20 @@ def cmd_appliance_info(backend):
             print('APPLIANCE backend=%s model=%s os=%s api=%s '
                   'openstack_managers=%d' % (
                       name, text(info.get('modelName')),
-                      text(info.get('osVersion')), text(client.api_version),
+                      text(info.get('osVersion')), text(api_version(client)),
                       managers))
+        except BackendTimeout:
+            errors += 1
+            print('APPLIANCE backend=%s error=timeout: no answer within %d s'
+                  % (name, APPLIANCE_TIMEOUT))
         except Exception as error:
             errors += 1
             print('APPLIANCE backend=%s error=%s: %s' % (
                 name, type(error).__name__, text(str(error)[:200])))
+        finally:
+            signal.alarm(0)
+        sys.stdout.flush()
+    signal.signal(signal.SIGALRM, previous)
     return 1 if errors else 0
 
 
@@ -563,8 +601,12 @@ def main():
 
 if __name__ == '__main__':
     try:
-        sys.exit(main())
+        status = main()
     except Exception as error:  # report one line; never a traceback
         message = ' '.join(str(error).split())
         print('ERROR %s: %s' % (type(error).__name__, message[:400]))
-        sys.exit(1)
+        status = 1
+    sys.stdout.flush()
+    # A driver thread still waiting on a VMstore that does not answer must
+    # not keep the process alive once the answer is out.
+    os._exit(status or 0)
