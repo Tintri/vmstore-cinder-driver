@@ -15,8 +15,8 @@
 # or written. Addresses and the VMstore identity are printed only as short
 # hashes, enough to tell whether two backends share them.
 #
-# Output lines start with a tag (INFO, ENABLED, REPL, VOL, VD, REC, FILE,
-# ERROR); the last line is END when the command completed.
+# Output lines start with a tag (INFO, ENABLED, REPL, VOL, VD, REFRESH, REC,
+# FILE, ERROR); the last line is END when the command completed.
 import argparse
 import datetime
 import hashlib
@@ -24,6 +24,8 @@ import importlib
 import logging
 import os
 import sys
+import time
+from urllib import parse
 
 from oslo_config import cfg
 from oslo_utils import importutils
@@ -167,6 +169,44 @@ def cmd_vd(section, volume_ids):
                  else word(first.get('instanceUuid'))))
 
 
+def cmd_refresh(section):
+    """One hypervisor refresh of the OpenStack managers on the backend's VMstore.
+
+    What Refresh does in the VMstore UI. Only the managers of the driver's
+    vmstore_refresh_openstack_region when it is set and matches one.
+    """
+    conf = backend(section)[0]
+    client, _package = vmstore_client(section)
+    items = client.get('datastore/default/hypervisorManagerConfig') or []
+    if isinstance(items, dict):
+        items = items.get('items', [items])
+    managers = [m for m in items if isinstance(m, dict)
+                and str(m.get('hypervisorType') or '').upper() == 'OPENSTACK']
+    region = str(conf.safe_get('vmstore_refresh_openstack_region')
+                 or '').strip().lower()
+    if region:
+        same = [m for m in managers
+                if str(m.get('region') or '').strip().lower() == region]
+        managers = same or managers
+    if not managers:
+        print('REFRESH manager=- error=no_OpenStack_hypervisor_manager')
+        return
+    # The refresh answers when it is complete: allow it more than a REST call.
+    client.timeout = (client.timeout[0], max(client.timeout[1], 900))
+    for manager in managers:
+        ident = str(manager.get('hypervisorManagerId') or '')
+        start = time.time()
+        try:
+            client.get('datastore/default/hypervisorManagerConfig/%s'
+                       '?refresh=true' % parse.quote(ident))
+            print('REFRESH manager=%s region=%s s=%d ok' % (
+                word(ident), word(manager.get('region')), time.time() - start))
+        except Exception as error:
+            print('REFRESH manager=%s region=%s s=%d error=%s' % (
+                word(ident), word(manager.get('region')), time.time() - start,
+                word(str(error)[:200])))
+
+
 def cmd_records(ctx, prefix, since):
     """Every volume record named <prefix>-*, deleted ones included.
 
@@ -218,10 +258,12 @@ def main():
     parser.add_argument('--since', type=int, default=0,
                         help='records: epoch seconds, created at or after')
     parser.add_argument('command', choices=[
-        'backend-info', 'repl-paths', 'volume', 'vd', 'records', 'files'])
+        'backend-info', 'repl-paths', 'volume', 'vd', 'refresh', 'records',
+        'files'])
     parser.add_argument('ids', nargs='*')
     args = parser.parse_args()
-    if args.command in ('backend-info', 'repl-paths', 'vd', 'files') \
+    if args.command in ('backend-info', 'repl-paths', 'vd', 'refresh',
+                        'files') \
             and not args.backend:
         parser.error('%s needs --backend' % args.command)
     if args.command == 'repl-paths' and not args.source:
@@ -251,6 +293,8 @@ def main():
         cmd_volume(ctx, args.ids)
     elif args.command == 'vd':
         cmd_vd(args.backend, args.ids)
+    elif args.command == 'refresh':
+        cmd_refresh(args.backend)
     elif args.command == 'records':
         cmd_records(ctx, args.prefix, args.since)
     else:

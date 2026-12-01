@@ -44,6 +44,8 @@ RAW_VOLUME_GB=${RAW_VOLUME_GB:-2}                      # size of the raw volume 
 IMAGE_VOLUME_GB=${IMAGE_VOLUME_GB:-1}                  # size of the image volumes (X7, X8, VM boot)
 REPL_PATH_OPTION=${REPL_PATH_OPTION:-off}              # on: B has cross_backend_clone_use_repl_path true
 VD_WAIT=${VD_WAIT:-120}                                # seconds to wait for VMstore to show a disk
+REFRESH=${REFRESH:-hypervisor}                         # then one hypervisor refresh on that VMstore (none: no refresh)
+VIEW_LIMIT=${VIEW_LIMIT:-1200}                         # and look until this many s: two 9-minute VMstore inventories, with margin
 INUSE=${INUSE:-on}                                     # off: X12 SKIP (no VM)
 CONFIG_DRIVE=${CONFIG_DRIVE:-true}                     # false: the guest reads its user data from metadata
 NETWORK_ID=${NETWORK_ID:-}; AZ=${AZ:-}; SRC_COMPUTE_ID=${SRC_COMPUTE_ID:-}
@@ -102,11 +104,15 @@ wait_vol() { local s i
   for ((i = 0; i < 1800; i += 10)); do s=$(vstat "$1")
     [[ "$s" =~ ^(creating|downloading|deleting|extending|maintenance|retyping|attaching|detaching|reserved|uploading|unknown)$ ]] || break; sleep 10
   done; echo "$s"; }
-wait_moved() { # volume ID -> vinfo once no retype or migration is in progress (at most an hour)
-  local x s m i
+wait_moved() { # volume ID -> vinfo once no retype or migration is in progress and it has settled (at most an hour)
+  # Cinder ends a migration in several writes (records swapped, then status and migration
+  # status, attachments last), and a read between them looks final: in-use, migration None,
+  # no attachment. Settled means the same answer twice, 10 s apart.
+  local x p= s m i
   for ((i = 0; i < 3600; i += 10)); do x=$(vinfo "$1"); s=${x%% *}; m=$(cut -d' ' -f2 <<<"$x")
-    if [[ "$s" =~ ^(retyping|maintenance|unknown|attaching|detaching|reserved)$ ]] || [[ "$m" =~ ^(starting|migrating|completing)$ ]]; then sleep 10; continue; fi
-    break
+    if [[ "$s" =~ ^(retyping|maintenance|unknown|attaching|detaching|reserved)$ ]] || [[ "$m" =~ ^(starting|migrating|completing)$ ]]; then p=; sleep 10; continue; fi
+    [ "$x" = "$p" ] && break
+    p=$x; sleep 10
   done; echo "$x"; }
 st_of() { local l; l=$(grep -v '^ *$' <<<"$1" | tail -1)
   if [[ "$l" =~ ^[a-z_-]+$ ]]; then echo "$l"
@@ -168,14 +174,24 @@ prep() { # volume ID -> sets P_SIDE, P_PATH, P_FMT (qemu-img info -U), P_NID; 1 
   P_FMT=$(ffmt "$P_SIDE" "$P_PATH"); echo "  $1: ${P_FMT:-unreadable} file on $P_SIDE ($P_PATH)"; [ -n "$P_FMT" ]; }
 
 VMSTORES="VMstore identity unknown"
-vd_check() { # side, volume ID -> "found after <n> s (path <p>)", "not found after <n> s" or "error: ..."
-  local o l n t0=$SECONDS
+# VMstore maps a moved file to the volume ID at its full inventory (every 9 minutes; a change
+# made while one runs waits for the next). So: look for VD_WAIT s, then one hypervisor refresh
+# on that VMstore (REFRESH=hypervisor; logged), then look until VIEW_LIMIT s.
+vd_check() { # side, volume ID -> "found after <n> s[ (only after ...)] (path <p>)", "not found after <n> s..." or "error: ..."
+  local o l n t0=$SECONDS lim=$VD_WAIT rf=
   while :; do
     o=$(helper "$1" vd --backend "$(sec_of "$1")" "$2")
     grep -qx END <<<"$o" || { echo "error: $(grep -m1 '^ERROR' <<<"$o" || echo "${o:0:200}")"; return 0; }
     l=$(grep -m1 '^VD' <<<"$o"); n=$(field found "$l")
-    if [ "${n:-0}" -ge 1 ]; then echo "found after $((SECONDS - t0)) s (path $(field path "$l"))"; return 0; fi
-    [ $((SECONDS - t0)) -ge "$VD_WAIT" ] && { echo "not found after $((SECONDS - t0)) s"; return 0; }
+    if [ "${n:-0}" -ge 1 ]; then echo "found after $((SECONDS - t0)) s${rf:+ (only $rf; not within $VD_WAIT s)} (path $(field path "$l"))"; return 0; fi
+    if [ $((SECONDS - t0)) -ge "$lim" ]; then
+      if [ -z "$rf" ] && [ "$REFRESH" = hypervisor ]; then
+        echo "  $(ts) VMstore $1: not within $VD_WAIT s: hypervisor refresh" >&2
+        helper "$1" refresh --backend "$(sec_of "$1")" | grep -E '^(REFRESH|ERROR)' | sed 's/^/    vmstore: /' >&2
+        rf="after a hypervisor refresh at $((SECONDS - t0)) s"; lim=$VIEW_LIMIT; continue
+      fi
+      echo "not found after $((SECONDS - t0)) s${rf:+ ($rf)}"; return 0
+    fi
     sleep 15
   done; }
 temps_of() { # volume ID -> live Cinder records of temporary migration volumes for it
@@ -250,6 +266,9 @@ precheck() {
   [[ "$RAW_VOLUME_GB" =~ ^([1-9]|10)$ ]] || { echo "  RAW_VOLUME_GB=$RAW_VOLUME_GB: use 1 to 10"; bad=1; }
   [[ "$IMAGE_VOLUME_GB" =~ ^[1-9][0-9]*$ ]] || { echo "  IMAGE_VOLUME_GB=$IMAGE_VOLUME_GB is not a size in GiB"; bad=1; }
   [[ "$VD_WAIT" =~ ^[0-9]+$ ]] || { echo "  VD_WAIT=$VD_WAIT is not a number of seconds"; bad=1; }
+  [[ "$VIEW_LIMIT" =~ ^[0-9]+$ ]] || { echo "  VIEW_LIMIT=$VIEW_LIMIT is not a number of seconds"; bad=1; }
+  case "$REFRESH" in hypervisor | none) ;; *) echo "  REFRESH=$REFRESH: use hypervisor or none"; bad=1 ;; esac
+  echo "  VMstore checks: VD_WAIT=$VD_WAIT s, REFRESH=$REFRESH, then looking until VIEW_LIMIT=$VIEW_LIMIT s"
   case "$REPL_PATH_OPTION" in on | off) ;; *) echo "  REPL_PATH_OPTION=$REPL_PATH_OPTION: use on or off"; bad=1 ;; esac
   x=$(type_info "$VOLUME_TYPE"); read -r BE_A QOS_A PROPS_A <<<"$x"
   x=$(type_info "$VOLUME_TYPE_B"); read -r BE_B QOS_B PROPS_B <<<"$x"

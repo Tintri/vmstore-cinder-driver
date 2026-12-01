@@ -39,9 +39,20 @@ replication path joins two of them); on one VMstore it is SKIP with that reason.
   `GET virtualDisk?uuid=<volume id>` through the driver's own client. VMstore answers a list
   with one item per disk (`path` is `<share directory>/volume-<id>`, `instanceUuid` and
   `uuid.uuid` are the volume ID) and an empty list for an unknown ID. The script waits up
-  to `VD_WAIT` seconds (default 120) for the disk to appear. For X12 it also reports a
-  lookup by the volume's name ID, since an attached volume keeps the temporary volume's
-  file name after migration.
+  to `VD_WAIT` seconds (default 120) for the disk to appear. If it has not, it asks that
+  VMstore for one hypervisor refresh (`cross_lab.py refresh`:
+  `GET datastore/default/hypervisorManagerConfig/<id>?refresh=true` for each OpenStack
+  manager, what Refresh does in the VMstore UI; `REFRESH=none` turns it off) and looks
+  again until `VIEW_LIMIT` seconds (default 1200). A migrated volume's file keeps the
+  temporary volume's name, and VMstore maps it to the volume ID at its full inventory, every
+  9 minutes; a change made while one runs waits for the next, so 20 minutes covers two. The
+  row says "found after N s (only after a hypervisor refresh at M s; not within 120 s)" when
+  it needed more than `VD_WAIT`. For X12 it also reports a lookup by the volume's name ID.
+- **Settled state:** after a retype the script reads the volume every 10 s until no retype
+  or migration is in progress and two reads in a row agree. Cinder ends a migration in
+  several writes (records swapped, then status and migration status, then the
+  attachments), and a read between them looks final: `in-use`, migration `None`, no
+  attachment.
 - **Copy path:** taken from the cinder-volume logs ("using Cinder's generic migration", or
   "stays on VMstore share" when A and B share one export). When the types differ in more
   than the backend name, Cinder does not ask the driver (`migrate_volume`) and copies
@@ -124,7 +135,9 @@ of the other suites; the B ones are new.
 | `RAW_VOLUME_GB` | 2 | raw volume of X4 to X6, 1 to 10 |
 | `VOLUME_TYPE_A2` | none | second type on A for X9; without it a private copy of `VOLUME_TYPE` is made and deleted |
 | `REPL_PATH_OPTION` | off | `on` when B has `cross_backend_clone_use_repl_path = true`: X2 or X3 runs, by whether a replication path from A to B exists |
-| `VD_WAIT` | 120 | seconds to wait for VMstore to show a disk |
+| `VD_WAIT` | 120 | seconds to wait for VMstore to show a disk before the refresh |
+| `REFRESH` | hypervisor | `none`: no hypervisor refresh on VMstore when `VD_WAIT` runs out |
+| `VIEW_LIMIT` | 1200 | seconds from the first look to the last: two 9-minute VMstore inventories, with margin |
 | `INUSE` | on | `off` skips X12 (no VM) |
 | `NETWORK_ID`, `AZ`, `SRC_COMPUTE_ID`, `FLAVOR_RAM_MB`, `CONFIG_DRIVE` | none, none, none, 256, true | VM placement; without a network the VM boots with no NIC; the probe comes as user data on a config drive unless `CONFIG_DRIVE=false` |
 | `PREFIX` | required | every object is named `<PREFIX>-*` |
@@ -204,7 +217,9 @@ A volume Cinder refuses to delete because of its migration status:
 | `helper failed ... no [<section>] section` | The host does not have that backend in its configuration, or `CINDER_CONF_DIR` is wrong. |
 | X1 SKIP "Cinder's API refuses it" | Expected with distinct backend names: see "TC-18 and Cinder". |
 | X4 or X7 SKIP "the pools of B report vmstore_qcow2_volumes ..." | The 3.0.12 source refuses to copy to a destination that does not report False; X11 covers that case. |
-| A retype row FAIL with "virtualDisk?uuid=...: not found" | VMstore did not associate the moved file with the volume within `VD_WAIT`. Check whether the clone in X5 or a later snapshot works (the driver refreshes the hypervisor then); raise `VD_WAIT` to see if it is only slow. |
+| A retype row FAIL with "virtualDisk?uuid=...: not found" | VMstore did not associate the moved file with the volume within `VIEW_LIMIT`, even after the run's hypervisor refresh. Check whether the clone in X5 or a later snapshot works (the driver refreshes the hypervisor then), and look for the disk by its file name (`volume-<name id>`) in the VMstore UI. |
+| A retype row PASS "only after a hypervisor refresh" | Seen in the first lab runs (PCD 2026.8, VMstore 6.0.3.2): the moved file was mapped to the volume ID only at VMstore's inventory. The row gives the time. |
+| X12 FAIL "ended status=in-use migration=None ... attached to -" | Runs before the settled-state fix: the script read the volume while Cinder was finishing the swap. The data, the section and the guest ticks in the log show whether the swap worked. |
 | X12 "guest probe not reporting" | The VM did not run its user data: check the console lines printed, `CONFIG_DRIVE`, and that `IMAGE_ID` is cirros. The row is SKIP when the move itself checked out. |
 | X12 PASS "refused by the deployment" | Nova or Cinder did not allow the in-use migration; the reason quotes the log line or user message. |
 | X13 FAIL | The reason lists the temporary volume records or the files left; look for them in the logs of the retype that made them. |
