@@ -4,7 +4,7 @@
 #
 # Usage (from a workstation, in this repository):
 #   swap.sh deploy <lab.env> <git-ref> [<host>...]       driver from `git archive <ref>`
-#   swap.sh rollback <lab.env> [<host>...]               back to the driver found before the first deploy
+#   swap.sh rollback <lab.env> [<host>...] [--backup <dir>]  back to the as-found driver (--backup: that backup, one host)
 #   swap.sh status <lab.env> [<host>...]                 driver and option state of each host
 #   swap.sh option <lab.env> <host> <section> <true|false> [--file <config file>]
 #   swap.sh option-rollback <lab.env> <host>             undo every option change on that host
@@ -26,8 +26,8 @@ PREFIX=${PREFIX:-lab}
 CINDER_VENV=${CINDER_VENV:-/opt/pf9/pf9-cindervolume-base}
 CINDER_CONF_DIR=${CINDER_CONF_DIR:-/opt/pf9/etc/pf9-cindervolume-base/conf.d}
 CINDER_LOG=${CINDER_LOG:-/var/log/pf9/cindervolume-base.log}
-YES=0; FILE=${OPTION_FILE:-}; ARGS=()
-while [ $# -gt 0 ]; do case "$1" in --yes) YES=1; shift ;; --file) FILE=${2:-}; shift 2 ;; *) ARGS+=("$1"); shift ;; esac; done
+YES=0; FILE=${OPTION_FILE:-}; BACKUP=; ARGS=()
+while [ $# -gt 0 ]; do case "$1" in --yes) YES=1; shift ;; --file) FILE=${2:-}; shift 2 ;; --backup) BACKUP=${2:?--backup needs a backup directory}; shift 2 ;; *) ARGS+=("$1"); shift ;; esac; done
 HERE=$(cd "$(dirname "$0")" && pwd)
 RDIR=/root/$PREFIX-driver-swap
 FILES="api.py __init__.py nfs.py options.py utils.py"
@@ -76,10 +76,13 @@ case "$CMD" in
     done ;;
   rollback)
     HOSTS=$(hosts_or_default ${ARGS[@]+"${ARGS[@]}"}) || exit 2
+    [[ -z "$BACKUP" || "$HOSTS" != *$'\n'* ]] || { echo "--backup names a directory on one host: give one host"; exit 2; }
     for h in $HOSTS; do
-      confirm "$h" "rollback" || { note "$h" rollback "not confirmed, stopped"; exit 1; }
+      confirm "$h" "rollback${BACKUP:+ to $BACKUP}" || { note "$h" rollback "not confirmed, stopped"; exit 1; }
       push_scripts "$h" || { note "$h" rollback "cannot reach host"; exit 1; }
-      if remote "$h" "host-driver.sh rollback"; then note "$h" rollback "pre-test driver running"
+      remote "$h" "host-driver.sh rollback${BACKUP:+ $(printf %q "$BACKUP")}"; rc=$?
+      if [ "$rc" = 0 ]; then note "$h" rollback "${BACKUP:-pre-test driver} running"
+      elif [ "$rc" = 3 ]; then note "$h" rollback "REFUSED: driver changed outside this tool (see output)"; exit 1
       else note "$h" rollback "FAILED (see output)"; exit 1; fi
     done ;;
   status)
