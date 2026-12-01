@@ -1134,3 +1134,70 @@ class VmstoreRetryOptionsTestCase(test.TestCase):
             conf.set_override(name, 0)
             self.assertEqual(0, conf[name])
             self.assertRaises(ValueError, conf.set_override, name, -1)
+
+
+class VmstoreCredentialLoggingTestCase(test.TestCase):
+    """The VMstore password and session token never reach the log (TC-19).
+
+    The driver logs every request at DEBUG with its body. The bundled 3.0.9
+    logged the login body as it was, password included; _send_raw masks
+    password-like keys since PR #14. Unique values make a leak easy to find.
+    """
+
+    PASSWORD = 'Pw-7c1e9b-must-not-be-logged'
+    TOKEN = 'Tk-5d2a8f-must-not-be-logged'
+    LOGGER = 'cinder.volume.drivers.vmstore.api'
+
+    def setUp(self):
+        set_vmstore_overrides()
+        super(VmstoreCredentialLoggingTestCase, self).setUp()
+        conf = _proxy_conf(retries=1)
+        conf.vmstore_password = self.PASSWORD
+        with mock.patch('requests.Session'):
+            self.proxy = api.VmstoreProxy('nfs', 'b', conf)
+        self.proxy.delay = mock.Mock(return_value=0)
+        self.proxy.update_host = mock.Mock()
+        # GET /api/info, which login reads first (not through _send).
+        self.proxy.session.get.return_value = _make_response(
+            200, {'preferredVersion': 'v310.205'})
+
+    def _login_response(self):
+        response = _make_response(200, {}, method='POST')
+        response.cookies = {'JSESSIONID': self.TOKEN}
+        return response
+
+    def _logged(self, records, error=None):
+        """All logged text; fails if it holds the password or the token."""
+        text = '\n'.join(record.getMessage() for record in records)
+        self.assertNotIn(self.PASSWORD, text)
+        self.assertNotIn(self.TOKEN, text)
+        if error is not None:
+            self.assertNotIn(self.PASSWORD, str(error))
+        return text
+
+    def test_login_body_is_logged_masked(self):
+        self.proxy.session.request.return_value = self._login_response()
+        with self.assertLogs(self.LOGGER, level='DEBUG') as logs:
+            self.assertTrue(self.proxy._auth())
+        text = self._logged(logs.records)
+        # The login request is logged, so the check above saw it.
+        self.assertIn('/session/login', text)
+        self.assertIn('***', text)
+
+    def test_login_again_after_401_is_logged_masked(self):
+        self.proxy.session.request.side_effect = [
+            _make_response(401, {'code': 'ERR-API-0401',
+                                 'message': 'Session expired'}),
+            self._login_response(),
+            _make_response(200, [{'id': '1'}]),
+        ]
+        with self.assertLogs(self.LOGGER, level='DEBUG') as logs:
+            self.assertEqual([{'id': '1'}],
+                             self.proxy._execute('get', 'some/path'))
+        self.assertIn('/session/login', self._logged(logs.records))
+
+    def test_failed_login_does_not_log_the_password(self):
+        self.proxy.session.request.side_effect = _refused()
+        with self.assertLogs(self.LOGGER, level='DEBUG') as logs:
+            error = self.assertRaises(api.VmstoreException, self.proxy._auth)
+        self.assertIn('/session/login', self._logged(logs.records, error))
