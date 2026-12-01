@@ -23,10 +23,15 @@ On each host, `/root/<PREFIX>-driver-swap/` (keep the same `PREFIX` until the ro
 
 - `backups/NNNN-<UTC time>/`: the driver files as they were before each change, with a
   `MANIFEST` (version, md5, owner, mode, driver directory). `0001-...` is the state before the
-  first deploy, the **pre-test state**; `rollback` returns there by default.
+  first deploy, the **pre-test state** (the as-found driver); `rollback` returns there by default.
+- `backups/superseded-<UTC time>/`: the backups of an earlier series, moved there when a
+  deploy found the driver changed outside this tool (see "When the driver was changed outside
+  this tool"). Never deleted; `status` lists them.
 - `option-backups/NNNN-<UTC time>/`: the config file as it was before each option change, with
   a `RECORD`. The first backup of each file is its pre-test copy.
-- `history.log`: one line per change.
+- `history.log`: one line per change. A deploy line ends with `files <md5>`, one md5 over the
+  five driver files it installed; with the rollback lines, this is how the tool knows what it
+  last left on the host.
 
 The driver directory is the one the cinder-volume service's own Python imports (on PCD 2026.8
 and later under `lib/python3.12`; an old copy under `lib/python3.9` is ignored by the service, and
@@ -104,7 +109,8 @@ Change the option on every host serving the backend, then check with `status` th
 `rollback` restores `backups/0001-...` (verified against its MANIFEST), saves the current files
 first, restarts and waits for the pre-test version's start line. `option-rollback` restores the
 first backup of every file it changed and restarts once. Both report "already" and change
-nothing when the host is already there.
+nothing when the host is already there. `rollback` refuses when the driver was changed outside
+this tool since its last deploy or rollback (see below).
 
 `status` ends with one line per host and tool:
 
@@ -112,7 +118,8 @@ nothing when the host is already there.
 | --- | --- |
 | `STATE: PRE-TEST, files and running driver match ...` | driver as found before the first deploy, and running |
 | `STATE: PRE-TEST FILES, but the last start line is not ...` | files restored, service not restarted on them |
-| `STATE: TEST BUILD <version> installed; pre-test is ...` | a test build is installed: roll back |
+| `STATE: TEST BUILD <version> installed; pre-test is ...` | what this tool last installed (a test build, or a backup named with `--backup`), not the as-found: roll back |
+| `STATE: CHANGED OUTSIDE THIS TOOL: installed <version> (nfs.py md5 ...) is not what this tool left (...)` | someone changed the driver since this tool's last deploy or rollback: `rollback` refuses, the next `deploy` keeps it as the as-found (see below) |
 | `STATE: UNKNOWN to this tool ...` | no backup in this `PREFIX`'s directory: nothing deployed from here (check other `/root/*-driver-swap` directories) |
 | `STATE: PRE-TEST, every changed file matches its first backup` / `STATE: CHANGED ...` | config files as found (PCD's `pf9_identifier_timestamp` lines ignored) / still changed |
 | `STATE: no option changed by this tool` | no option backups |
@@ -120,7 +127,7 @@ nothing when the host is already there.
 ### If the scripts cannot finish
 
 On the host, as root, with `D` the driver directory shown by `status` and `BK` the
-`backups/0001-...` directory:
+`backups/0001-...` directory (or any backup `status` lists, superseded ones included):
 
 ```bash
 cd "$BK" && md5sum -c <(grep -E '\.py$' MANIFEST)                       # backup intact
@@ -132,6 +139,37 @@ grep 'Starting volume driver VmstoreNfsDriver' /var/log/pf9/cindervolume-base.lo
 
 For a config file: `cp -a option-backups/0001-.../<file> <conf.d>/<file>` (the first backup of
 that file), then restart the same way.
+
+## When the driver was changed outside this tool
+
+The tool knows what it last left on each host: the build of its last deploy, or the backup its
+last rollback (or failed deploy) restored, from `history.log` and the backups' `MANIFEST`s.
+Driver files (md5 of the five files) that match neither that nor the as-found backup were
+changed by someone else, for example a colleague who copied a newer build into the driver
+directory by hand and restarted cinder-volume (a deploy from another `PREFIX` directory counts
+too). A plain `rollback` would put the old as-found driver back and undo that install, so:
+
+- `status` reports `STATE: CHANGED OUTSIDE THIS TOOL: installed <version> (nfs.py md5 ...) is
+  not what this tool left (<last deploy or rollback> at <time>)`.
+- `rollback` without a backup refuses and changes nothing (exit code 3 on the host, `REFUSED`
+  in the `swap.sh` summary, `rollback refused` in `history.log`). Ask the other users of the
+  host whether the installed driver should stay.
+- `deploy` starts a new series: it moves the existing backups to
+  `backups/superseded-<UTC time>/` (kept, never deleted), records `new series` in
+  `history.log`, and its backup of the installed driver becomes the new `0001-...`, the
+  as-found that `rollback` returns to after the test.
+- To restore a specific backup anyway, from either series, name it as `status` lists it, for
+  one host (backup names differ per host):
+
+  ```bash
+  ./swap.sh rollback my-lab.env root@<host> --backup /root/<PREFIX>-driver-swap/backups/superseded-<UTC time>/0001-<UTC time>
+  ```
+
+  On the host: `host-driver.sh rollback <backup_dir>`. The current files are backed up first,
+  as with every rollback.
+
+When `history.log` does not say what the tool left (a deploy line written before this check,
+whose build directory was removed since), the tool cannot tell and behaves as before.
 
 ## Checklist for the ticket
 
