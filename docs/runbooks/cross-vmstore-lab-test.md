@@ -103,9 +103,10 @@ driver also needs, in the cinder-volume service serving B, a section for A's `na
   same host), with the service's Python and environment (`CINDER_VENV`, `CINDER_CONF_DIR`;
   the defaults are PCD paths), `qemu-img`, `qemu-io` and `md5sum`, and the backend's share
   mounted. The run copies `cross_lab.py` to `/root/<PREFIX>-lab` there and removes it at the
-  end. The helper only reads: Cinder records, the service configuration, the root of a
-  share, and VMstore with GET requests through the driver's own client (which logs in as the
-  driver does). Credentials stay in the configuration and are never printed; addresses and
+  end. The helper reads Cinder records, the service configuration, the root of a share, and
+  VMstore with GET requests through the driver's own client (which logs in as the driver
+  does). Its one action is `refresh`: a hypervisor refresh on that VMstore when a disk is not
+  listed within `VD_WAIT` (`REFRESH=none` turns it off). Credentials stay in the configuration and are never printed; addresses and
   the VMstore identity appear only as short hashes.
 - Optional: ssh to every host serving A (`LOG_SSH`) and B (`LOG_SSH_B`) for log lines and the
   copy path.
