@@ -432,12 +432,13 @@ cleanup() {
 # Retype a detached volume to the other backend with on-demand migration and check it there:
 # status, backend, data (MD5 of the whole file), VMstore's view of the disk, nothing left.
 move_row() { # row, TC text, volume ID, destination side, MD5 before
-  local row=$1 tc=$2 id=$3 to=$4 want=$5 from o x s m sec t0 l p sum vd left how nid
+  local row=$1 tc=$2 id=$3 to=$4 want=$5 from o x s m sec t0 el l p sum vd left how nid
   from=$(other_side "$to"); l=$(vrec "$id"); nid=$(field name_id "$l")
   echo "  retype $id to $(type_of "$to") (on-demand migration), $from to $to"
   t0=$SECONDS; o=$(cli "openstack volume set --type '$(type_of "$to")' --retype-policy on-demand $id"); [ -n "$o" ] && show <<<"$o"
-  x=$(wait_moved "$id"); read -r s m sec _ <<<"$x"
-  echo "  after $((SECONDS - t0)) s: status=$s migration=$m section=$sec"; logs_for "$id"
+  # The retype time ends when the volume settles; the VMstore check after it has its own time.
+  x=$(wait_moved "$id"); read -r s m sec _ <<<"$x"; el=$((SECONDS - t0))
+  echo "  after $el s: status=$s migration=$m section=$sec"; logs_for "$id"
   if [ "$sec" != "$(sec_of "$to")" ] || [ "$s" != available ]; then
     result "$row" FAIL "$tc: retype $from to $to ended status=$s migration=$m on ${sec}$([ -n "$o" ] && echo ", CLI: ${o:0:150}")$(m2=$(umsg "$id"); [ -n "$m2" ] && echo ", message: $m2"); $VMSTORES"
     return 1
@@ -445,10 +446,10 @@ move_row() { # row, TC text, volume ID, destination side, MD5 before
   how=$(copy_path "$id"); l=$(vrec "$id"); p=$(field path "$l"); sum=$(fsum "$to" "$p")
   vd=$(vd_check "$to" "$id"); left=$(after_move "$id" "$from" "$nid")
   echo "  on $to: $p, MD5 $sum (before $want); VMstore $to virtualDisk?uuid=$id: $vd; left behind: ${left:-nothing}; $how"
-  if [ "$sum" != "$want" ]; then result "$row" FAIL "$tc: on $to after $((SECONDS - t0)) s but the data differs (MD5 $sum, before $want); $how; $VMSTORES"
+  if [ "$sum" != "$want" ]; then result "$row" FAIL "$tc: on $to after $el s but the data differs (MD5 $sum, before $want); $how; $VMSTORES"
   elif [[ "$vd" != found* ]]; then result "$row" FAIL "$tc: on $to, data matches, but VMstore $to virtualDisk?uuid=<volume id>: $vd; $how; $VMSTORES"
   elif [ -n "$left" ]; then result "$row" FAIL "$tc: on $to, data matches, VMstore $to has the disk, but left behind: $left; $VMSTORES"
-  else result "$row" PASS "$tc: retype $from to $to in $((SECONDS - t0)) s by $how; data matches (MD5 of the whole file); VMstore $to has the disk ($vd); no temporary volume or source file left; $VMSTORES"; fi
+  else result "$row" PASS "$tc: retype $from to $to in $el s by $how; data matches (MD5 of the whole file); VMstore $to has the disk ($vd); no temporary volume or source file left; $VMSTORES"; fi
   return 0; }
 
 refuses_copy_to() { # side -> why a 3.0.12 source refuses a generic copy to it (empty: it does not)
