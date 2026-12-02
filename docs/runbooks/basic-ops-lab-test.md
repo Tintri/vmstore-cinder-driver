@@ -61,7 +61,7 @@ Each row names the test cases (TC-nn) of the VMstore sanity test plan it covers.
 | **B7** | TC-14 | Clone of B1, 2 GB: as B5. |
 | **B8** | TC-11, TC-29, TC-31 | VM booted from B2 on `SRC_COMPUTE_ID`: `ACTIVE`; VMstore shows B2's disk under the instance (the disk's `instanceUuid` is the Nova server ID) and lists the instance as a VM. |
 | **B9** | TC-10, TC-31 | B1 attached: the guest is given 1 GiB (`virsh domblkinfo`); 16 MiB of 0xc3 at 64 MiB are written through the VM's QEMU; VMstore shows B1 under the instance; detach; the file holds every pattern; the next attach reads 0xc3 back through QEMU. |
-| **B10** | TC-16 | While B1 is attached, an extend to `OVERSIZE_GB` (default 100000 GB): refused, the volume stays `in-use` at 1 GB, the file and the guest's disk keep their size. The row says who refused (the API, for example the quota, or a user message after the request). |
+| **B10** | TC-16 | While B1 is attached, an extend beyond its pool's capacity as Cinder's scheduler sees it (`total_capacity_gb` x `max_over_subscription_ratio` for a thin pool, `total_capacity_gb` for a thick one, plus 2 GB; `OVERSIZE_GB` sets a size instead): refused, the volume stays `in-use` at 1 GB, the file and the guest's disk keep their size. The row says the size, the limit and who refused (the API, for example the quota, or a user message after the request). SKIP when the backend reports `online_extend_support` False (drivers before 3.0.12): Cinder's scheduler then refuses every extend of an attached volume, whatever its size, so the capacity check is never reached. |
 | **B11** | none | B1 detached, extended 1 to 2 GB: 2 GiB in Cinder and on the share, every pattern kept, the added space reads zero, VMstore still lists it. |
 | **B12** | TC-32 | The VM is deleted; VMstore no longer lists it as a VM. |
 | **B13** | TC-32 | B4 to B7 deleted: gone in Cinder, files gone from the share, VMstore lists none of them. |
@@ -177,7 +177,7 @@ cp lab.env.example my-lab.env     # edit hosts, volume type, image, PREFIX
 Run it from a workstation; it drives everything over ssh. Output goes to the terminal and to
 a log file under `$TMPDIR` (path printed at the end). Settings (environment or env file):
 `DISCOVER_TIMEOUT` (120), `GONE_TIMEOUT` (120), `REFRESH` (`hypervisor` or `none`),
-`REFRESH_TIMEOUT` (60), `VIEW_LIMIT` (1200), `STATS_TIMEOUT` (300), `OVERSIZE_GB` (100000).
+`REFRESH_TIMEOUT` (60), `VIEW_LIMIT` (1200), `STATS_TIMEOUT` (300), `OVERSIZE_GB` (auto).
 To see what VMstore's own inventory does without the run's refresh, run with `REFRESH=none`.
 
 Exit codes: `0` every check passed (SKIP allowed), `1` a check failed, `2` precheck or
@@ -255,6 +255,8 @@ your `PREFIX`.
 | B9 "not checked: QEMU's report of the write" | The command ran but no report was found on the monitor or in the domain log (another log location, or the host's log is not readable). The file check after detach still decides. Runs before the locale fix also landed here, with `REPORT none` after three devices: virsh's "setlocale: No such file or directory" (a locale such as `LC_CTYPE=UTF-8` sent by a macOS ssh client) looked like an error answer. |
 | B12 "VM unknown after delete" | The CLI's answer for a deleted server was not recognised (for example "No Server found for <id>" from newer clients). |
 | `hypervisor refresh failed` | The VMstore user of the backend may not be allowed to refresh managers, or the REST version is older than v310.171. Run with `REFRESH=none`. |
+| B10 SKIP "online_extend_support False" | Expected with drivers before 3.0.12, which cannot extend an attached volume: Cinder refuses every such extend before it checks capacity. |
+| B10 FAIL `error_extending` | The size fitted the pool as the scheduler sees it, so Cinder passed the extend and the driver failed to grow the file: VMstore refuses files that large (a 100,000 GB file on VMstore 6.0.3.2). Happens with an `OVERSIZE_GB` below the pool's thin limit; leave it `auto`. The volume's data is unchanged; B16 still deletes it. |
 | B10 PASS "refused by the API" | The project's gigabytes quota refused it before the scheduler. Raise the quota to test the backend's capacity check. |
 | B18 SKIP | No python-cinderclient on the CLI host. |
 | B19 SKIP | Debug logging is off on cinder-volume; the check is only meaningful with debug on. |

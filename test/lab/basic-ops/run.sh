@@ -43,10 +43,11 @@ REFRESH=${REFRESH:-hypervisor}              # hypervisor: one hypervisor refresh
 REFRESH_TIMEOUT=${REFRESH_TIMEOUT:-60}      # s at least to look again after that refresh
 VIEW_LIMIT=${VIEW_LIMIT:-1200}              # s from the step to the last look: two 9-minute VMstore inventories, with margin
 STATS_TIMEOUT=${STATS_TIMEOUT:-300}         # s for the pool statistics to match the share (B18)
-OVERSIZE_GB=${OVERSIZE_GB:-100000}          # B10: an in-use extend to this size must be refused
-for v in DISCOVER_TIMEOUT GONE_TIMEOUT REFRESH_TIMEOUT VIEW_LIMIT STATS_TIMEOUT OVERSIZE_GB; do
+OVERSIZE_GB=${OVERSIZE_GB:-auto}            # B10: size of the in-use extend that must be refused; auto: above the pool's capacity
+for v in DISCOVER_TIMEOUT GONE_TIMEOUT REFRESH_TIMEOUT VIEW_LIMIT STATS_TIMEOUT; do
   [[ "${!v}" =~ ^[0-9]+$ ]] || { echo "$v must be a whole number"; exit 2; }
 done
+[[ "$OVERSIZE_GB" =~ ^([0-9]+|auto)$ ]] || { echo "OVERSIZE_GB must be a whole number or auto"; exit 2; }
 case "$REFRESH" in hypervisor | none) ;; *) echo "REFRESH must be hypervisor or none"; exit 2 ;; esac
 VOL_API=3.42                                                    # Block Storage API version for in-use extend
 
@@ -499,12 +500,55 @@ b9() {
   fi
   judge B9 "$tc" "attach and detach; guest sees 1 GiB; data written through the hypervisor read back from the file after detach and through the next attach; $v"; }
 
+# The pool a volume is on, as Cinder's scheduler sees it: one line of key=value words.
+pool_caps() { # volume ID -> "online=.. total=.. free=.. prov=.. ratio=.. thin=.. reserved=.." or nothing
+  local host; host=$(cli "openstack volume show $1 -f value -c os-vol-host-attr:host" | tail -1)
+  cli "openstack volume backend pool list --long -f json" | python3 -c '
+import json, sys
+text = sys.stdin.read()
+try:
+    pools = json.JSONDecoder().raw_decode(text[text.index("["):])[0]
+except ValueError:
+    pools = []
+keys = (("online", "online_extend_support"), ("total", "total_capacity_gb"),
+        ("free", "free_capacity_gb"), ("prov", "provisioned_capacity_gb"),
+        ("ratio", "max_over_subscription_ratio"), ("thin", "thin_provisioning_support"),
+        ("reserved", "reserved_percentage"))
+for pool in pools:
+    if pool.get("Name") == sys.argv[1]:
+        caps = pool.get("Capabilities") or {}
+        print(" ".join("%s=%s" % (k, "".join(str(caps.get(c, "-")).split())) for k, c in keys))
+        break
+' "$host" 2>/dev/null; }
+
+# B10 needs an extend the scheduler must refuse for capacity. Cinder's capacity filter refuses
+# a thin pool when (provisioned + size) / total > max_over_subscription_ratio, a thick one when
+# size > free. Cinder's capabilities filter refuses EVERY attached extend on a backend that
+# reports online_extend_support False (drivers before 3.0.12), whatever the size: then the
+# row cannot test capacity and is SKIP. OVERSIZE_GB=auto sizes the extend above total * ratio.
+oversize() { # pool caps, current size -> new size in GB, or "skip <reason>"
+  local caps=$1 before=$2 online total ratio thin
+  online=$(field online " $caps"); total=$(field total " $caps"); ratio=$(field ratio " $caps"); thin=$(field thin " $caps")
+  if [ "$online" = False ]; then
+    echo "skip the backend reports online_extend_support False: Cinder's scheduler refuses every extend of an attached volume there (drivers before 3.0.12), so the capacity check is not reached"; return; fi
+  if [ "$OVERSIZE_GB" != auto ]; then echo "$OVERSIZE_GB"; return; fi
+  [ -n "$caps" ] || { echo "skip the volume's pool was not found in openstack volume backend pool list (OVERSIZE_GB=<size> sets the size)"; return; }
+  [[ "$total" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "skip the pool reports total_capacity_gb $total: no size is over its capacity"; return; }
+  if [ "$thin" != True ]; then ratio=1
+  elif ! [[ "$ratio" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    echo "skip the pool reports max_over_subscription_ratio $ratio, which the scheduler computes itself: set OVERSIZE_GB above its limit"; return; fi
+  awk -v t="$total" -v r="$ratio" -v b="$before" 'BEGIN {if (r < 1) r = 1; printf "%d\n", b + int(t * r) + 2}'; }
+
 b10() {
-  local tc=TC-16 o s z f g m before why
-  echo "### B10 $(ts) in-use extend of $PREFIX-empty to $OVERSIZE_GB GB (over capacity: must be refused)"
+  local tc=TC-16 o s z f g m before why caps size limit
+  echo "### B10 $(ts) in-use extend of $PREFIX-empty beyond its pool's capacity (must be refused)"
   [ "$ATT" = 1 ] || { result B10 FAIL "$tc: not tested: volume not attached (B9)"; return; }
-  before=$(vsize "$E")
-  o=$(cli "openstack --os-volume-api-version $VOL_API volume set --size $OVERSIZE_GB $E"); [ -n "$o" ] && show <<<"$o"
+  before=$(vsize "$E"); caps=$(pool_caps "$E"); echo "  pool, as the scheduler sees it: ${caps:-not found}"
+  size=$(oversize "$caps" "$before")
+  if [[ "$size" == skip* ]]; then result B10 SKIP "$tc: ${size#skip }"; return; fi
+  limit="OVERSIZE_GB"; [ "$OVERSIZE_GB" = auto ] && limit="total_capacity_gb $(field total " $caps") x max_over_subscription_ratio $(field ratio " $caps")"
+  echo "  extend to $size GB (above $limit)"
+  o=$(cli "openstack --os-volume-api-version $VOL_API volume set --size $size $E"); [ -n "$o" ] && show <<<"$o"
   s=$(wait_vol "$E"); z=$(vsize "$E"); f=$(field size "$(finfo "$E")"); g=$(gsize "$VM" "$(nameid "$E")")
   m=$(cli "openstack --os-volume-api-version 3.3 volume message list -f value -c 'Resource UUID' -c 'User Message'" | awk -v r="$E" '$1 == r {$1 = ""; print}' | head -1)
   [ -n "$m" ] && echo "  user message:$m"
@@ -513,8 +557,8 @@ b10() {
     if [ -n "$o" ]; then why="refused by the API ($(head -1 <<<"$o" | cut -c1-140))"
     elif [ -n "$m" ]; then why="refused after the request ($(cut -c1-140 <<<"$m"))"
     else why="not applied, with neither an error nor a user message"; fi
-    result B10 PASS "$tc: $why; volume stays in-use at $before GB, file$([ -n "$g" ] && echo ' and guest') unchanged"
-  else result B10 FAIL "$tc: extend to $OVERSIZE_GB GB left volume $s, $z GB, file $f bytes$([ -n "$g" ] && echo ", guest $g bytes")"; fi; }
+    result B10 PASS "$tc: extend to $size GB (above $limit) $why; volume stays in-use at $before GB, file$([ -n "$g" ] && echo ' and guest') unchanged"
+  else result B10 FAIL "$tc: extend to $size GB (above $limit) left volume $s, $z GB, file $f bytes$([ -n "$g" ] && echo ", guest $g bytes")"; fi; }
 
 b11() {
   local tc="no TC, extend" s t specs=$ZERO
